@@ -15,6 +15,8 @@ ASR = "FunAudioLLM/Fun-ASR-Nano-2512"
 VAD = "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch"
 LANGUAGES = {"auto": None, "zh": "中文", "en": "英文", "ja": "日文", "yue": "粤语"}
 BYTES_PER_MS = 32  # 16 kHz mono signed PCM16
+VAD_BLOCK_MS = 30000
+END_SILENCE_MS = 550
 FORMATS = ("srt", "vtt", "json")
 
 
@@ -115,7 +117,7 @@ def samples(pcm, offset, size):
 
 def speech_ranges(pcm, size, vad):
     # Keep the VAD state across blocks, including speech spanning a block boundary.
-    block = 30000 * BYTES_PER_MS
+    block = VAD_BLOCK_MS * BYTES_PER_MS
     cache = {}
     cursor = 0
     for offset in range(0, size, block):
@@ -124,10 +126,10 @@ def speech_ranges(pcm, size, vad):
         result = vad.generate(
             input=audio,
             cache=cache,
-            chunk_size=30000,
+            chunk_size=VAD_BLOCK_MS,
             is_streaming_input=False,
             is_final=final,
-            max_end_silence_time=550,
+            max_end_silence_time=END_SILENCE_MS,
         )
         for start, end in result[0]["value"]:
             start = max(cursor, int(start))

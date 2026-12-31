@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import sys
 import tempfile
+from time import perf_counter
 
 from .. import transcribe as cli
 from . import Unsupported, UNSUPPORTED, RETRY_IMPORT, RETRY_LOADER
@@ -118,20 +119,31 @@ def infer(args):
                 ValueError,
             ) as error:
                 raise Retry(RETRY_LOADER, error) from error
-        size = decoded.result()
         vad = cli.load_model(cli.VAD, "cpu", args, max_single_segment_time=20000)
+        detector = None
         if "cuda-vad" not in args.disable:
-            from .vad import enable_cuda_vad
+            from .vad import can_use_fast_vad, enable_cuda_vad, fast_ranges
 
             if enable_cuda_vad(vad):
-                print("语音检测 · FSMN 编码器使用 CUDA", file=sys.stderr)
+                if "fast-vad" not in args.disable and can_use_fast_vad(vad):
+                    detector = fast_ranges
+                mode = "CUDA 拼帧与快速分段" if detector else "FunASR 分段"
+                print(f"语音检测 · FSMN 编码器使用 CUDA · {mode}", file=sys.stderr)
             else:
                 print("当前 VAD 编码器不是 FSMN，保留原有设备。", file=sys.stderr)
         detection = None
 
+        def detect():
+            size = decoded.result()
+            start = perf_counter()
+            ranges = detector(pcm, size, vad) if detector else list(cli.speech_ranges(pcm, size, vad))
+            print(f"VAD · {len(ranges)} 段 · {perf_counter() - start:.3f} 秒", file=sys.stderr)
+            return ranges
+
         def start_vad():
             nonlocal detection
-            detection = pool.submit(list, cli.speech_ranges(pcm, size, vad))
+            # Queued behind FFmpeg, so model loading can start before decoding finishes.
+            detection = pool.submit(detect)
 
         if fast_load:
             root = args.model_dir or cli.cached_model_dir(cli.ASR, args.offline, args.cache_dir)

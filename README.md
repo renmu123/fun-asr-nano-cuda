@@ -63,12 +63,21 @@ $media = ".\example.mp4"
 | `lazy-import` | 仅在 CPython 3.13.x、PyTorch 2.9.x 和快速加载路径尝试延迟注册。其他环境正常导入。Windows 版本查询单独检查平台接口。 |
 | `fast-load` | 权重无法映射时改为内存加载。模型工厂接口不兼容时在新进程中使用标准导入与加载，重新检查 Qwen3 结构后继续加速解码。 |
 | `cuda-vad` | 加速路径默认使用 CUDA 运行 FSMN 语音检测网络。按音频块一次性取回分数，在主机上按原有顺序判定语音边界。该选项可用于与原有的语音切分对照。 |
+| `fast-vad` | 在兼容的 CUDA FSMN 上启用快速分段。保留原始滤波器组，使用 CUDA 拼帧和归一化。关闭此项可单独对照 FunASR 分段，保留 CUDA 网络。 |
 | `graph` | CUDA Graph 接口缺失或捕获失败且流已安全退出捕获时，使用相同 KV 缓存逐步执行。 |
 | `graph-reuse` | 解码时仅保留上一批的图。兼容时重置输入和 KV 缓存后重放。关闭复用后仍可为每批单独捕获图。 |
 | `fused` | 批大小为 10 或 16 时尝试融合归一化、旋转位置编码和前馈计算。编译、加载或数值检查失败时使用 PyTorch 运算。 |
 | `attention` | 仅尝试批大小 10、提示长度 65、KV 容量 192、无填充且精度设置兼容的布局。其他布局和检查失败时使用 PyTorch SDPA。 |
 
 各项导入或加载重试最多一次，发生在独立进程中。写入输出后不重试。解码器在[非默认流中捕获 CUDA Graph](https://docs.pytorch.org/docs/2.9/notes/cuda.html#constraints)。自定义算子查询 [NVRTC 支持的架构](https://docs.nvidia.com/cuda/nvrtc/index.html) 并针对当前 GPU 的 SM 编译。Windows 和 Linux 分别查找对应的运行库。自定义算子在首次使用相应形状前，使用独立随机数生成器构造样本，对照当前 PyTorch 的 BF16 结果。小样本比对不能保证所有输入都相同，[SDPA 后端](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)也可能影响浮点结果。
+
+### 语音检测
+
+音频解码和模型加载并行。VAD 按 30 秒读取 16 kHz 单声道 PCM。快速路径在提取下一块的滤波器组特征时，让 CUDA 完成上一块的 FSMN 推理。只在文件首尾填充，跨块保留拼帧上下文、网络缓存和语音判定状态。终端会显示 VAD 耗时，不含等待 FFmpeg 完成的时间。
+
+默认配置下每帧 400 个采样点，归一化样本的绝对值不超过 1。按照原算法的能量下限，帧能量在约 −60 到 26.03 dB 之间，信噪比高于 −87 dB。默认的两项 −100 dB 门限都不会排除任何帧，因此可省去能量计算。能量或信噪比门限可能影响结果、启用了动态静音策略或模型配置不兼容时，保留原有的 FunASR 分段。
+
+可使用 `--engine fast --disable fast-vad` 对照新旧分段，保持批大小、热词等其他参数一致。一次约 123 分钟的直播回放对照中，739,230 帧的静音概率和 1,655 段起止时间完全一致。该结果仅覆盖测试过的输入和设备。
 
 ## 验证与限制
 
@@ -81,9 +90,9 @@ $media = ".\example.mp4"
 ```powershell
 & $python -m unittest discover -s tests -v
 
-# 可选的真机图复用检查，无需下载模型
+# 可选的真机图复用和 VAD 拼帧检查，无需下载模型
 $env:FUN_ASR_TEST_CUDA = "1"
-& $python -m unittest discover -s tests -p test_graph_reuse.py -v
+& $python -m unittest discover -s tests -v
 ```
 
 常规测试无需下载模型或使用 GPU。验证实际转写时可用 `--engine fast` 处理长录音，检查输出、时间轴和终端中的批次数。建议使用新进程分别测量各路径，包含启动与退出时间。
