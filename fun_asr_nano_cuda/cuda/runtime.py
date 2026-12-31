@@ -44,10 +44,11 @@ class Runtime:
         if "graph-reuse" not in self.disabled and "graph" not in self.disabled:
             self._graph = (layout, inputs, fused, attention)
 
-    def lookup_graph(self, layout):
+    def discard_incompatible_graph(self, layout):
+        """Free stale KV tensors before prefill without counting a graph replay."""
         if self._graph is None:
-            return None
-        previous, inputs, fused, attention = self._graph
+            return
+        previous, _, fused, attention = self._graph
         if (
             previous != layout
             or "graph-reuse" in self.disabled
@@ -56,7 +57,12 @@ class Runtime:
             or (attention and "attention" in self.disabled)
         ):
             self.drop_graph()
+
+    def lookup_graph(self, layout):
+        self.discard_incompatible_graph(layout)
+        if self._graph is None:
             return None
+        _, inputs, fused, attention = self._graph
         self.used["graph-reuse"] += 1
         self.used["graph"] += 1
         if fused:

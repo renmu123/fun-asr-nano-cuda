@@ -100,6 +100,18 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsNone(self.runtime.lookup_graph(other))
             self.assertIsNone(self.runtime.lookup_graph(layout))
 
+    def test_prefill_check_only_discards_incompatible_graphs(self):
+        layout, inputs = (8, 72, True), object()
+        for other in ((8, 80, True), (8, 72, False), (5, 72, True)):
+            self.runtime.remember_graph(layout, inputs, fused=True, attention=True)
+            self.runtime.discard_incompatible_graph(layout)
+            self.assertFalse(self.runtime.used)
+            self.assertIs(self.runtime.lookup_graph(layout), inputs)
+            self.runtime.discard_incompatible_graph(other)
+            self.assertIsNone(self.runtime.lookup_graph(layout))
+            self.assertEqual(self.runtime.used["graph-reuse"], 1)
+            self.runtime.used.clear()
+
     def test_graph_can_be_discarded_before_growing_kv(self):
         layout = (32, 96, False)
         self.runtime.remember_graph(layout, object(), fused=True, attention=True)

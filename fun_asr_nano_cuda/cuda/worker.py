@@ -1,6 +1,6 @@
 """Disposable worker. Only this process changes PyTorch's import behavior."""
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from itertools import pairwise
 import sys
 import tempfile
 from time import perf_counter
@@ -18,6 +18,18 @@ def batch_plan(ranges, width):
     return [order[i : i + width] for i in range(0, len(order), width)]
 
 
+def graph_retention_plan(batches, width):
+    """A graph can only be reused by the immediately following decode group."""
+    sizes = [
+        min(width, len(ids) - start)
+        for ids in batches
+        for start in range(0, len(ids), width)
+    ]
+    # A zero sentinel releases the last graph before CTC, even for a full batch.
+    sizes.append(0)
+    return [current == following for current, following in pairwise(sizes)]
+
+
 def recognize(torch, args, pcm, ranges, model):
     from ..batch import generate_batch, compact_alignment
     from .decode import generate
@@ -28,14 +40,18 @@ def recognize(torch, args, pcm, ranges, model):
     encoder_width = args.encoder_batch_size or width
     width = min(width, encoder_width)
     batches = batch_plan(ranges, encoder_width)
-    decode_count = sum((len(ids) + width - 1) // width for ids in batches)
+    retention = graph_retention_plan(batches, width)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     runtime = Runtime(set(args.disable))
-    generator = partial(generate, model.model.llm, runtime)
+    keep_graph = iter(retention)
+
+    def generator(**kwargs):
+        return generate(model.model.llm, runtime, keep_graph=next(keep_graph), **kwargs)
+
     print(
         f"CUDA · BF16 · {len(ranges)} 段，声学编码 {len(batches)} 批，上限 {encoder_width}，"
-        f"解码 {decode_count} 批，上限 {width}",
+        f"解码 {len(retention)} 批，上限 {width}",
         file=sys.stderr,
     )
     results = [None] * len(ranges)

@@ -185,8 +185,12 @@ def prepare_step(runtime, llm, token, position_ids, past, mask, capacity, padded
     return previous
 
 
-def generate(llm, runtime, **kwargs):
+def generate(llm, runtime, *, keep_graph=True, **kwargs):
     ids = _decode(llm, runtime, **kwargs)
+    # _decode has returned, so the graph is the last owner of its static KV.
+    # Drop it before the existing allocator flush, without another CUDA sync.
+    if not keep_graph:
+        runtime.drop_graph()
     torch.cuda.empty_cache()
     return ids
 
@@ -212,6 +216,10 @@ def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_ne
     eos = llm.config.eos_token_id
     position_ids = mask.long().cumsum(-1) - 1
     position_ids.masked_fill_(mask == 0, 1)
+    padded = not mask.all().item()
+    # Width alone was known at the previous step. Now the complete layout is
+    # available, so an obsolete cache need not overlap the new prefill.
+    runtime.discard_incompatible_graph((b, capacity, padded))
     pre = llm(
         inputs_embeds=x,
         attention_mask=mask,
@@ -223,7 +231,6 @@ def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_ne
     token = pre.logits[:, -1].argmax(-1, keepdim=True)
     past = pre.past_key_values
     del pre
-    padded = not mask.all().item()
     # Release idle encoder / prefill blocks before allocating the fixed KV buffers.
     torch.cuda.empty_cache()
     step, token, pos, offset, past, valid = prepare_step(

@@ -133,6 +133,21 @@ class RoutingTests(unittest.TestCase):
 
 
 class FastBatchTests(unittest.TestCase):
+    def test_release_before_tail_or_end_even_if_last_group_is_full(self):
+        plan = worker.graph_retention_plan
+        self.assertEqual(plan([], 8), [])
+        self.assertEqual(plan([range(1)], 8), [False])
+        self.assertEqual(plan([range(8), range(8)], 8), [True, False])
+        self.assertEqual(plan([range(8), range(8), range(1)], 8), [True, False, False])
+
+    def test_release_tracks_decoder_groups_across_encoder_boundaries(self):
+        # Decode widths are 4,4,2 | 4,4,2 | 2. The last two can share a graph.
+        batches = [range(10), range(10), range(2)]
+        self.assertEqual(
+            worker.graph_retention_plan(batches, 4),
+            [True, False, False, True, False, True, False],
+        )
+
     def test_stable_order(self):
         self.assertEqual(
             worker.batch_plan([(0, 55), (60, 90), (100, 130), (170, 200)], 2), [[1, 2], [3, 0]]
