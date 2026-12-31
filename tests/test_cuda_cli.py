@@ -1,0 +1,92 @@
+"""Exercise worker isolation and retry decisions without ML packages or a GPU."""
+from contextlib import redirect_stderr
+from io import StringIO
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from fun_asr_nano_cuda import cli
+from fun_asr_nano_cuda.cuda import worker, startup, Unsupported, UNSUPPORTED
+
+
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / "input with spaces.mp4"
+        self.source.touch()
+        self.enterContext(redirect_stderr(StringIO()))
+        self.enterContext(patch.dict(os.environ, FUNASR_MODEL_DIR="", FUNASR_VAD_MODEL_DIR=""))
+        self.call = self.enterContext(patch.object(subprocess, "call", return_value=0))
+        self.standard = self.enterContext(patch.object(cli.transcribe, "standard"))
+
+    def test_cpu_and_single_utterance_never_launch_cuda(self):
+        for flag in (
+            ["--engine", "standard"],
+            ["--device", "cpu"],
+            ["--batch-size", "1"],
+            ["--batch-size", "32"],
+        ):
+            self.assertEqual(cli.run([str(self.source), *flag]), 0)
+        self.assertEqual(self.standard.call_count, 4)
+        self.call.assert_not_called()
+
+    def test_retry_only_when_unsupported(self):
+        self.enterContext(patch.object(cli, "eligible", return_value=True))
+        argv = [str(self.source), "--offline", "--formats", "vtt", "json"]
+        self.call.return_value = UNSUPPORTED
+        self.assertEqual(cli.run(argv), 0)
+        self.standard.assert_called_once()
+        self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
+        self.standard.reset_mock()
+        self.assertEqual(cli.run([*argv, "--engine", "fast"]), 1)
+        self.call.return_value = 9
+        self.assertEqual(cli.run(argv), 9)
+        self.standard.assert_not_called()
+
+    def test_offline_scope_and_no_retry_on_success(self):
+        self.enterContext(patch.object(cli, "eligible", return_value=True))
+        self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE="0"))
+
+        def check(cmd):
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            return 0
+
+        self.call.side_effect = check
+        self.assertEqual(cli.run([str(self.source), "--offline"]), 0)
+        self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+        self.standard.assert_not_called()
+
+    def test_worker_never_retries_failed_write(self):
+        with patch.object(worker.cli, "parse_args"), patch.object(
+            worker, "infer", return_value=([], [])
+        ), patch.object(worker.cli, "write_results", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                worker.main()
+
+
+class FastBatchTests(unittest.TestCase):
+    def test_stable_order(self):
+        self.assertEqual(
+            worker.batch_plan([(0, 55), (60, 90), (100, 130), (170, 200)], 2), [[1, 2], [3, 0]]
+        )
+
+    def test_live_layout(self):
+        plan = worker.batch_plan([(i, i + 1) for i in range(1655)], 16)
+        self.assertEqual(list(map(len, plan)), [16] * 103 + [7])
+
+    def test_only_supported_groups(self):
+        for count, width in [(1, 16), (17, 16), (3, 1), (32, 32)]:
+            with self.subTest(count=count, width=width), self.assertRaises(Unsupported):
+                worker.batch_plan([(i, i + 1) for i in range(count)], width)
+
+    def test_environment_mismatch_skips_torch_import(self):
+        with patch.object(startup, "supported", return_value=False):
+            before = list(sys.meta_path)
+            with self.assertRaises(Unsupported):
+                startup.load_torch()
+            self.assertEqual(before, sys.meta_path)

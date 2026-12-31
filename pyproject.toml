@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=75,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fun-asr-nano-cuda"
+version = "0.1.0"
+description = "Local Fun-ASR-Nano subtitles with an optional CUDA Graph decoder"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[project.scripts]
+fun-asr-nano-cuda = "fun_asr_nano_cuda.cli:main"
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.packages.find]
+include = ["fun_asr_nano_cuda*"]
+
+[tool.setuptools.package-data]
+"fun_asr_nano_cuda.cuda" = ["*.cu"]
+
+[tool.black]
+line-length = 104
+target-version = ["py311"]
