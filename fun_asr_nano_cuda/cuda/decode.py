@@ -1,11 +1,14 @@
 """Greedy Qwen3 decode on a non-default stream with bounded graph storage."""
 
+from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from . import kernels, Unsupported
 from .qwen import apply_rotary_pos_emb
+from .runtime import attention_allowed
+from .verify import check_fused, check_attention
 
 
 def capacity_for(llm, b, length, limit):
@@ -73,50 +76,86 @@ def next_token(ops, attention, llm, token, positions, offset, past, mask):
     return llm.lm_head(h)[:, 0].argmax(-1, keepdim=True)
 
 
-def capture(llm, token, positions, offset, past, valid, padded):
-    locations = torch.arange(valid.size(1), device=token.device)
+def backend_context(padded):
+    cuda = torch.backends.cuda
+    math_enabled = getattr(cuda, "math_sdp_enabled", None)
+    if not callable(math_enabled) or not math_enabled():
+        return nullcontext()
+    # PyTorch uses efficient attention for padded sequences on the reference
+    # build. Keep math available when that backend cannot handle the layout.
+    allowed = [SDPBackend.MATH]
+    efficient_enabled = getattr(cuda, "mem_efficient_sdp_enabled", None)
+    if padded and callable(efficient_enabled) and efficient_enabled():
+        allowed.insert(0, SDPBackend.EFFICIENT_ATTENTION)
+    return sdpa_kernel(allowed)
 
-    # Select and compile kernels before capture. Other shapes use PyTorch.
+
+def execution_step(runtime, llm, token, positions, offset, past, valid, padded, prompt):
+    locations = torch.arange(valid.size(1), device=token.device)
     b, capacity = valid.shape
-    ops = kernels.fused() if b in (10, 16) else None
-    attention = None
-    if (
-        not padded
-        and b == 10
-        and capacity == 192
-        and int(offset.item()) == 65
-        and not torch.backends.cuda.matmul.allow_tf32
-        and not torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed()
-    ):
-        attention = kernels.attention()
+    ops = attention = None
+    if b in (10, 16):
+        ops = runtime.optional("fused", kernels.fused, b, lambda mod: check_fused(mod, b, llm))
+    if attention_allowed(torch.backends.cuda, b, prompt, capacity, padded):
+        attention = runtime.optional(
+            "attention", kernels.attention, capacity, lambda mod: check_attention(mod, token.device)
+        )
 
     def step():
         mask = (valid & (locations <= offset))[:, None, None, :]
         return next_token(ops, attention, llm, token, positions, offset, past, mask)
 
-    # On this Windows/PyTorch build HF uses efficient SDPA for padded batches,
-    # but math SDPA for unpadded GQA. Using one backend for both changes tokens.
-    backend = SDPBackend.EFFICIENT_ATTENTION if padded else SDPBackend.MATH
-    stream = torch.cuda.current_stream()
-    g = torch.cuda.CUDAGraph()
-    with sdpa_kernel(backend):
+    def eager():
+        with backend_context(padded):
+            return step()
+
+    if "graph" in runtime.disabled:
+        return eager
+    if not callable(getattr(torch.cuda, "CUDAGraph", None)):
+        runtime.skip("graph", "当前 PyTorch 没有 CUDA Graph 接口")
+        return eager
+
+    with backend_context(padded):
+        # Warm-up only touches the current position, so replay and eager decode
+        # can start at the same offset after a failed capture.
         for _ in range(2):
             step()
-        stream.synchronize()
-        g.capture_begin()
+        torch.cuda.current_stream().synchronize()
         try:
-            output = step()
-        finally:
-            g.capture_end()
-    # Keep all externally allocated graph input storage alive until the last replay.
-    return g, output, locations
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin()
+            try:
+                output = step()
+            finally:
+                graph.capture_end()
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except (RuntimeError, NotImplementedError, AttributeError) as exc:
+            if torch.cuda.is_current_stream_capturing():
+                raise
+            runtime.skip("graph", exc)
+            return eager
+
+    # Hold all graph inputs (including locations) until the last replay.
+    def replay(keep_alive=step):
+        graph.replay()
+        return output
+
+    runtime.used["graph"] += 1
+    return replay
 
 
-def generate(llm, *, inputs_embeds, attention_mask, pad_token_id, max_new_tokens):
+def generate(llm, runtime, **kwargs):
+    ids = _decode(llm, runtime, **kwargs)
+    torch.cuda.empty_cache()
+    return ids
+
+
+def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_new_tokens):
     x, mask, limit = inputs_embeds, attention_mask, max_new_tokens
     b, s, _ = x.shape
     if (
-        not 1 < b <= 16
+        not 1 <= b <= 16
         or mask.shape != (b, s)
         or not 1 < limit <= 512
         or pad_token_id != llm.config.eos_token_id
@@ -152,20 +191,18 @@ def generate(llm, *, inputs_embeds, attention_mask, pad_token_id, max_new_tokens
     offset = torch.full((1,), s, dtype=torch.long, device=x.device)
     valid = torch.ones((b, capacity), dtype=torch.bool, device=x.device)
     valid[:, :s].copy_(mask)
-    graph, output, locations = capture(llm, token, pos, offset, past, valid, padded)
+    step = execution_step(runtime, llm, token, pos, offset, past, valid, padded, s)
     done = token.eq(eos)
     result = [token.clone()]
     stopped = False
     for j in range(1, limit):
         if s + j - 1 < capacity:
-            graph.replay()
-            proposed = output
+            proposed = step()
         else:
             # All static slots now contain real positions. Reuse them as a normal
             # DynamicCache and continue to the original EOS or max_new_tokens.
-            if graph is not None:
-                graph = None
-                del output, locations
+            if step is not None:
+                step = None
                 growing = valid.to(mask.dtype)
             growing = F.pad(growing, (0, 1), value=1)
             out = llm(

@@ -4,10 +4,11 @@ from pathlib import Path
 import ctypes as c
 import os
 import math
+import sys
 import torch
+from .runtime import architecture
 
 SCALE = 128**-0.5
-OPTIONS = (b"--gpu-architecture=sm_120", b"--std=c++17")
 P, U, I, C, Z = c.c_void_p, c.c_uint, c.c_int, c.c_char_p, c.c_size_t
 
 
@@ -16,37 +17,69 @@ def check(rc, name):
         raise RuntimeError(f"{name} failed ({rc})")
 
 
+@lru_cache(maxsize=1)
+def nvrtc():
+    root = Path(torch.__file__).resolve().parent
+    major = str(torch.version.cuda).split(".")[0]
+    if not major.isdecimal():
+        raise ValueError("当前 PyTorch 无 CUDA 运行时")
+    search = [
+        root / "lib",
+        root.parent / "nvidia" / "cuda_nvrtc" / "lib",
+        root.parent / "nvidia" / ("cu" + major) / "lib",
+    ]
+    if sys.platform == "win32":
+        for folder in search:
+            for dll in sorted(folder.glob(f"nvrtc64_{major}*.dll")):
+                if ".alt." not in dll.name:
+                    with os.add_dll_directory(str(folder)):
+                        return c.WinDLL(str(dll))
+        raise FileNotFoundError("未找到与 PyTorch 匹配的 NVRTC DLL")
+    for folder in search:
+        for file in sorted(folder.glob(f"libnvrtc.so.{major}*")):
+            return c.CDLL(str(file))
+    return c.CDLL(f"libnvrtc.so.{major}")
+
+
 def compile_cuda(filename):
     src = Path(__file__).with_name(filename).read_bytes()
-    dll = Path(torch.__file__).parent / "lib" / "nvrtc64_120_0.dll"
-    with os.add_dll_directory(str(dll.parent)):
-        lib = c.WinDLL(str(dll))
-        prog = P()
-        check(
-            lib.nvrtcCreateProgram(c.byref(prog), C(src), C(filename.encode("ascii")), 0, None, None),
-            "nvrtcCreateProgram",
-        )
-        try:
-            rc = lib.nvrtcCompileProgram(prog, len(OPTIONS), (C * len(OPTIONS))(*OPTIONS))
-            size = Z()
-            if rc:
-                lib.nvrtcGetProgramLogSize(prog, c.byref(size))
-                log = c.create_string_buffer(size.value)
-                lib.nvrtcGetProgramLog(prog, log)
-                raise RuntimeError(log.value.decode(errors="replace"))
-            check(lib.nvrtcGetCUBINSize(prog, c.byref(size)), "nvrtcGetCUBINSize")
-            buf = c.create_string_buffer(size.value)
-            check(lib.nvrtcGetCUBIN(prog, buf), "nvrtcGetCUBIN")
-            return buf.raw
-        finally:
-            lib.nvrtcDestroyProgram(c.byref(prog))
+    lib = nvrtc()
+    n = I()
+    check(lib.nvrtcGetNumSupportedArchs(c.byref(n)), "nvrtcGetNumSupportedArchs")
+    supported = (I * n.value)()
+    check(lib.nvrtcGetSupportedArchs(supported), "nvrtcGetSupportedArchs")
+    arch = architecture(torch.cuda.get_device_capability(), supported)
+    options = (f"--gpu-architecture={arch}".encode("ascii"), b"--std=c++17")
+    return compile_program(lib, filename, src, options)
+
+
+def compile_program(lib, filename, src, options):
+    prog = P()
+    check(
+        lib.nvrtcCreateProgram(c.byref(prog), C(src), C(filename.encode("ascii")), 0, None, None),
+        "nvrtcCreateProgram",
+    )
+    try:
+        rc = lib.nvrtcCompileProgram(prog, len(options), (C * len(options))(*options))
+        size = Z()
+        if rc:
+            lib.nvrtcGetProgramLogSize(prog, c.byref(size))
+            log = c.create_string_buffer(size.value)
+            lib.nvrtcGetProgramLog(prog, log)
+            raise RuntimeError(log.value.decode(errors="replace"))
+        check(lib.nvrtcGetCUBINSize(prog, c.byref(size)), "nvrtcGetCUBINSize")
+        buf = c.create_string_buffer(size.value)
+        check(lib.nvrtcGetCUBIN(prog, buf), "nvrtcGetCUBIN")
+        return buf.raw
+    finally:
+        lib.nvrtcDestroyProgram(c.byref(prog))
 
 
 class Module:
     def __init__(self):
         self.device = torch.cuda.current_device()
         cubin = compile_cuda(self.filename)
-        self.driver = d = c.WinDLL("nvcuda.dll")
+        self.driver = d = c.WinDLL("nvcuda.dll") if sys.platform == "win32" else c.CDLL("libcuda.so.1")
         self.mod = P()
         check(d.cuModuleLoadData(c.byref(self.mod), C(cubin)), "cuModuleLoadData")
         self.fn = {}

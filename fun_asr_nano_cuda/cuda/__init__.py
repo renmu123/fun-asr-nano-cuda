@@ -1,6 +1,9 @@
-"""Isolated CUDA inference for the pinned Nano checkpoint."""
+"""CUDA inference for the Nano checkpoint. Keep this module free of ML imports."""
 
 UNSUPPORTED = 75
+RETRY_IMPORT = 76
+RETRY_LOADER = 77
+FEATURES = ("lazy-import", "fast-load", "graph", "fused", "attention")
 
 
 class Unsupported(Exception):

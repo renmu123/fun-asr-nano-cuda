@@ -4,6 +4,7 @@ from importlib import machinery, util
 import importlib
 import pkgutil
 import platform
+from contextlib import ExitStack
 import sys
 from unittest.mock import patch
 
@@ -50,43 +51,48 @@ def win_version(system="", release="", version="", **kwargs):
     return system, release, ".".join(map(str, actual))
 
 
-def supported():
-    if sys.platform != "win32" or sys.version_info[:3] != (3, 13, 5):
-        return False
-    from importlib.metadata import version
-    from sysconfig import get_platform
-
-    return (
-        hasattr(platform, "_syscmd_ver")
-        and get_platform() == "win-amd64"
-        and version("torch") == "2.9.1+cu128"
-        and version("torchaudio") == "2.9.1+cu128"
-        and version("funasr") == "1.4.29"
-        and version("transformers") == "4.57.6"
-    )
-
-
-def load_torch():
-    if "torch" in sys.modules or not supported():
-        raise Unsupported("CUDA fast mode requires the tested Windows/Python/PyTorch stack")
-    finder = DeferredModules(META | OPTIONAL)
-    with patch.object(platform, "_syscmd_ver", win_version):
-        sys.meta_path.insert(0, finder)
-        try:
-            import torch
-        finally:
-            sys.meta_path.remove(finder)
-    # Collect before model construction while the Python object graph is small.
-    gc.collect(2)
+def can_defer():
+    """Only this optional optimization relies on the torch 2.9 import layout."""
     if (
-        not torch.cuda.is_available()
-        or not torch.cuda.is_bf16_supported(including_emulation=False)
-        or torch.cuda.get_device_capability() != (12, 0)
-        or torch.cuda.get_device_name() != "NVIDIA GeForce RTX 5070 Ti"
-        or torch.backends.cuda.is_flash_attention_available()
+        sys.implementation.name != "cpython"
+        or sys.version_info[:2] != (3, 13)
+        or not hasattr(util, "LazyLoader")
     ):
-        raise Unsupported("Unsupported CUDA hardware or attention backend")
+        return False
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("torch").startswith("2.9.")
+    except PackageNotFoundError:
+        # A source checkout may be importable without distribution metadata.
+        return False
+
+
+def load_torch(lazy):
+    with ExitStack() as stack:
+        if lazy:
+            if (
+                sys.platform == "win32"
+                and hasattr(platform, "_syscmd_ver")
+                and hasattr(sys.getwindowsversion(), "platform_version")
+            ):
+                stack.enter_context(patch.object(platform, "_syscmd_ver", win_version))
+            finder = DeferredModules(META | OPTIONAL)
+            sys.meta_path.insert(0, finder)
+            stack.callback(sys.meta_path.remove, finder)
+        import torch
+    if lazy:
+        gc.collect(2)
     return torch
+
+
+def check_device(torch):
+    if not torch.version.cuda or not torch.cuda.is_available():
+        raise Unsupported("需要可用的 NVIDIA CUDA 设备")
+    if not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise Unsupported("显卡不支持原生 BF16")
+    if not callable(getattr(torch.nn.functional, "scaled_dot_product_attention", None)):
+        raise Unsupported("当前 PyTorch 缺少 SDPA")
 
 
 def _load_registry():

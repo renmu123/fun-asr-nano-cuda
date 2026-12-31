@@ -314,6 +314,8 @@ def write_subtitles(target, content, force):
 
 
 def parse_args(argv=None):
+    from .cuda import FEATURES
+
     parser = argparse.ArgumentParser(prog="fun-asr-nano-cuda", description="使用 Fun-ASR-Nano 为本地音视频生成字幕")
     parser.add_argument("input", type=Path, help="本地音频或视频")
     outputs = parser.add_mutually_exclusive_group()
@@ -339,7 +341,10 @@ def parse_args(argv=None):
         "--engine",
         choices=["auto", "fast", "standard"],
         default="auto",
-        help="auto 在已验证环境尝试 CUDA 加速，fast 要求加速，standard 使用常规识别",
+        help="auto 按能力选择 CUDA 加速，fast 要求加速解码，standard 使用常规识别",
+    )
+    parser.add_argument(
+        "--disable", action="append", choices=FEATURES, default=[], help="单独停用一项可选优化，支持重复指定"
     )
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument(

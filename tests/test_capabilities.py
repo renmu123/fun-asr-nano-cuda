@@ -1,0 +1,115 @@
+"""Exercise independent CUDA capabilities without importing the real torch package."""
+from contextlib import redirect_stderr
+from importlib.metadata import PackageNotFoundError
+from io import StringIO
+import sys
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+from fun_asr_nano_cuda.cuda import Unsupported, startup
+from fun_asr_nano_cuda.cuda.runtime import Runtime, architecture, attention_allowed
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_patch_release_changes_only_affect_optional_import_hooks(self):
+        with patch.object(sys, "version_info", (3, 13, 11)), patch(
+            "importlib.metadata.version", return_value="2.9.2+cu130"
+        ):
+            self.assertTrue(startup.can_defer())
+        with patch.object(sys, "version_info", (3, 13, 11)), patch(
+            "importlib.metadata.version", return_value="2.10.0+cu130"
+        ):
+            self.assertFalse(startup.can_defer())
+
+    def test_missing_torch_metadata_uses_normal_import(self):
+        with patch.object(sys, "version_info", (3, 13, 5)), patch(
+            "importlib.metadata.version", side_effect=PackageNotFoundError("torch")
+        ):
+            self.assertFalse(startup.can_defer())
+
+    def test_regular_torch_import_skips_hooks(self):
+        before = list(sys.meta_path)
+        torch = NS()
+        with patch.dict(sys.modules, torch=torch), patch.object(startup, "DeferredModules") as finder:
+            self.assertIs(startup.load_torch(False), torch)
+            finder.assert_not_called()
+        self.assertEqual(before, sys.meta_path)
+
+    def test_device_check_does_not_require_gpu_name_arch_or_flash_flag(self):
+        torch = NS(
+            version=NS(cuda="12.6"),
+            cuda=NS(
+                is_available=lambda: True,
+                is_bf16_supported=lambda including_emulation: not including_emulation,
+            ),
+            nn=NS(functional=NS(scaled_dot_product_attention=lambda: None)),
+        )
+        startup.check_device(torch)
+        torch.cuda.is_bf16_supported = lambda **kw: False
+        with self.assertRaises(Unsupported):
+            startup.check_device(torch)
+        torch.version.cuda = None
+        with self.assertRaises(Unsupported):
+            startup.check_device(torch)
+
+    def test_native_architecture_must_be_supported_by_the_compiler(self):
+        for major, minor in [(8, 0), (8, 6), (8, 9), (9, 0), (12, 0)]:
+            arch = architecture((major, minor), [80, 86, 89, 90, 120])
+            self.assertEqual(arch, f"sm_{major}{minor}")
+        for cap in [(12, 0), (7, 5)]:
+            with self.assertRaises(ValueError):
+                architecture(cap, [75, 80, 90])
+
+    def test_attention_checks_shape_and_numeric_flags_independently(self):
+        cuda = NS(
+            matmul=NS(allow_tf32=False),
+            math_sdp_enabled=lambda: True,
+            fp16_bf16_reduction_math_sdp_allowed=lambda: False,
+        )
+        self.assertTrue(attention_allowed(cuda, 10, 65, 192, False))
+        for args in [
+            (16, 65, 192, False),
+            (10, 64, 192, False),
+            (10, 65, 192, True),
+            (10, 65, 160, False),
+        ]:
+            self.assertFalse(attention_allowed(cuda, *args))
+        cuda.matmul.allow_tf32 = True
+        self.assertFalse(attention_allowed(cuda, 10, 65, 192, False))
+        cuda.matmul.allow_tf32 = False
+        with patch.object(cuda, "math_sdp_enabled", None):
+            self.assertFalse(attention_allowed(cuda, 10, 65, 192, False))
+        del cuda.fp16_bf16_reduction_math_sdp_allowed
+        self.assertFalse(attention_allowed(cuda, 10, 65, 192, False))
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.runtime = Runtime()
+        self.enterContext(redirect_stderr(StringIO()))
+
+    def test_missing_nvrtc_is_not_retried_on_every_batch(self):
+        broken = Mock(side_effect=OSError("NVRTC not found"))
+        probe = Mock()
+        for _ in range(3):
+            self.assertIsNone(self.runtime.optional("fused", broken, 16, probe))
+        broken.assert_called_once()
+        probe.assert_not_called()
+        self.assertEqual(self.runtime.disabled, {"fused"})
+
+    def test_failed_numeric_probe_disables_only_one_module(self):
+        failed = Mock(side_effect=ValueError("mismatch"))
+        self.assertIsNone(self.runtime.optional("attention", Mock(), 192, failed))
+        self.assertEqual(self.runtime.disabled, {"attention"})
+        fused = object()
+        self.assertIs(self.runtime.optional("fused", lambda: fused, 16, Mock()), fused)
+        self.assertEqual(self.runtime.used, {"fused": 1})
+
+    def test_verify_once_per_layout(self):
+        probe = Mock()
+        module = object()
+        for width in (16, 16, 10, 16):
+            self.runtime.optional("fused", lambda: module, width, probe)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(self.runtime.used["fused"], 4)

@@ -67,9 +67,15 @@ def load_model(root, start_vad):
             or kw.get("excludes")
         ):
             raise RuntimeError("Unsupported Nano checkpoint override")
-        sd = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+        try:
+            sd = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+        except RuntimeError as exc:
+            if "mmap" not in str(exc).lower():
+                raise
+            print("权重无法映射，使用内存加载。", file=sys.stderr)
+            sd = torch.load(path, map_location="cpu", weights_only=True)
         dst = model.state_dict()
-        if set(sd) != set(dst) or len(sd) != 1347:
+        if set(sd) != set(dst) or not sd:
             raise ValueError("Unexpected checkpoint keys")
         for key, weight in sd.items():
             target = dst[key]

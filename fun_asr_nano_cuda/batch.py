@@ -72,7 +72,9 @@ def compact_alignment(model, frames, response):
 
 
 @torch.inference_mode()
-def generate_batch(auto, audio, language, hotwords, dtype, *, align_result=aligned_result):
+def generate_batch(
+    auto, audio, language, hotwords, dtype, *, align_result=aligned_result, generate=None
+):
     """Use Nano's own frontend, prompt and alignment with a padded encoder/LLM pass."""
     model = auto.model
     device = next(model.parameters()).device
@@ -106,7 +108,8 @@ def generate_batch(auto, audio, language, hotwords, dtype, *, align_result=align
 
     del adapted, tokens, sources, rows, features, contents, row
     with torch.autocast("cuda", dtype=precision, enabled=dtype == "bf16"):
-        generated = llm.generate(
+        generator = llm.generate if generate is None else generate
+        generated = generator(
             inputs_embeds=embeds,
             attention_mask=mask,
             pad_token_id=llm.config.pad_token_id or llm.config.eos_token_id,

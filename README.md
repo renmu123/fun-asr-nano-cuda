@@ -2,22 +2,22 @@
 
 用 Fun-ASR-Nano-2512 把本地音视频转成 SRT、WebVTT 或带词级时间戳的 JSON。支持自动语言识别、热词、按语音时长组批和离线模型。一条命令处理一个文件，转写完成后退出，不保留模型进程。
 
-项目包含标准 FunASR 路径和一个实验性的 CUDA Graph 解码器。加速路径针对 **Windows 11、RTX 5070 Ti 和指定版本的 PyTorch** 验证。两条路径的文字和时间戳可能有差异，重要字幕请人工核对。
+项目包含标准 FunASR 路径和一个实验性的 CUDA 解码器。默认按设备能力和可用接口选择优化。加速解码需要 NVIDIA CUDA、原生 BF16、PyTorch SDPA 和兼容的 Nano 模型。显卡名称、Python 补丁版本和 Flash Attention 的可用性都不会单独阻止加速。两条路径的文字和时间戳可能有差异，重要字幕请人工核对。
 
 ## 安装
 
-准备能从命令行运行的 FFmpeg 和 uv。在项目根目录打开 PowerShell，使用以下命令复现已验证环境。
+准备能从命令行运行的 FFmpeg 和 uv。项目使用 Python 3.11 或以上版本。下面的 PowerShell 示例使用本机验证过的版本组合，其他环境请先安装与驱动匹配的 PyTorch 和同版本的 torchaudio。
 
 ```powershell
 ffmpeg -version
 uv venv --python 3.13.5
 $python = ".\.venv\Scripts\python.exe"
 uv pip install --python $python torch==2.9.1+cu128 torchaudio==2.9.1+cu128 --index-url https://download.pytorch.org/whl/cu128
-uv pip install --python $python .
+uv pip install --python $python . funasr==1.4.29 transformers==4.57.6 tokenizers==0.22.2
 & $python -m fun_asr_nano_cuda --help
 ```
 
-只用标准 CPU 识别时可跳过 CUDA 版 PyTorch 安装。依赖版本见 [requirements.txt](requirements.txt)。使用其他系统、显卡或软件版本时，优先选择 `--engine standard`。安装包提供同名的 `fun-asr-nano-cuda` 命令，也可在源码目录直接用 `python -m fun_asr_nano_cuda`。
+只用标准 CPU 识别时可跳过 CUDA 版 PyTorch 安装。若希望使用兼容范围内的其他版本，最后的安装命令可以简化为 `uv pip install --python $python .`。依赖范围见 [requirements.txt](requirements.txt)。这些范围用于安装，实际能力由推理时检查。安装包提供 `fun-asr-nano-cuda` 命令，也可在源码目录直接用 `python -m fun_asr_nano_cuda`。
 
 ## 转写
 
@@ -48,15 +48,29 @@ $media = ".\example.mp4"
 
 | 参数 | 行为 |
 | --- | --- |
-| `--engine auto` | 默认。在候选环境中启动独立加速进程。加速路径报告不适用时，使用标准路径重新处理输入。 |
-| `--engine fast` | 强制加速。环境、输入或模型不满足条件时返回非零状态。适合核对加速是否实际生效。 |
+| `--engine auto` | 默认。先尝试局部回退。若无法完成 CUDA 解码且尚未写文件，再使用标准路径。CPU 和显式批大小 1 或超过 16 时直接使用标准路径。 |
+| `--engine fast` | 要求使用 CUDA 加速解码器，允许单项优化停用。无法运行加速解码时返回非零状态。 |
 | `--engine standard` | 走标准加载和 Transformers 生成。批大小为 1 时直接调用 FunASR 的 `AutoModel.generate`。 |
 
-快速路径要求 Windows AMD64、Python 3.13.5、PyTorch 和 torchaudio 2.9.1+cu128、FunASR 1.4.29、Transformers 4.57.6、RTX 5070 Ti、原生 BF16 及匹配的注意力后端。批大小为 2 到 16，自动模式按可用显存选择。仅一段或最后一批只有一段时需要标准路径，自动回退会增加启动成本。
+加速路径的批大小上限为 2 到 16，默认按可用显存选择。即使实际只有一段或最后一批只剩一段，仍可直接解码。终端会显示设备、导入和加载方式，以及实际使用 CUDA Graph、融合算子和自定义 Attention 的批次数。
 
-加速进程将音频提取与框架导入并行，延迟部分 PyTorch 模块注册，再将 VAD 与权重传输并行。模型结构与权重形状校验通过后，解码使用 CUDA Graph 和有界 KV 缓存。匹配的张量形状使用自定义 CUDA 核函数，由 PyTorch 附带的 NVRTC 在进程内编译。普通转写无需预编译二进制文件。快速导入会推迟部分模块的注册副作用，只用于单请求推理进程。
+### 排查兼容性
+
+用 `--disable` 单独关闭某项优化。可重复指定，例如 `--engine fast --disable fused --disable attention` 可检查只使用 PyTorch 算子的 CUDA 解码。
+
+| `--disable` 参数 | 自动处理方式 |
+| --- | --- |
+| `lazy-import` | 仅在 CPython 3.13.x、PyTorch 2.9.x 和快速加载路径尝试延迟注册。其他环境正常导入。Windows 版本查询单独检查平台接口。 |
+| `fast-load` | 权重无法映射时改为内存加载。模型工厂接口不兼容时在新进程中使用标准导入与加载，重新检查 Qwen3 结构后继续加速解码。 |
+| `graph` | CUDA Graph 接口缺失或捕获失败且流已安全退出捕获时，使用相同 KV 缓存逐步执行。 |
+| `fused` | 批大小为 10 或 16 时尝试融合归一化、旋转位置编码和前馈计算。编译、加载或数值检查失败时使用 PyTorch 运算。 |
+| `attention` | 仅尝试批大小 10、提示长度 65、KV 容量 192、无填充且精度设置兼容的布局。其他布局和检查失败时使用 PyTorch SDPA。 |
+
+各项导入或加载重试最多一次，发生在独立进程中。写入输出后不重试。解码器在[非默认流中捕获 CUDA Graph](https://docs.pytorch.org/docs/2.9/notes/cuda.html#constraints)。自定义算子查询 [NVRTC 支持的架构](https://docs.nvidia.com/cuda/nvrtc/index.html) 并针对当前 GPU 的 SM 编译。Windows 和 Linux 分别查找对应的运行库。自定义算子在首次使用相应形状前，使用独立随机数生成器构造样本，对照当前 PyTorch 的 BF16 结果。小样本比对不能保证所有输入都相同，[SDPA 后端](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)也可能影响浮点结果。
 
 ## 验证与限制
+
+完整转写实测环境为 Windows 11、RTX 5070 Ti、Python 3.13.5 和 PyTorch 2.9.1+cu128。本次兼容性改动前后，两条视频的加速版 SRT、VTT 和完整 JSON 均逐字节一致。两套 CUDA 源码还通过了 SM 80、86、87、89、90、100、101、120 的 NVRTC 编译检查。其他显卡、Linux 和其他 PyTorch 版本尚未完成真机转写验证。
 
 整理前的两组同批对照均以 16 段为上限。短视频 26 段的 SRT 和完整 JSON 逐字节一致。长视频 1,655 段中有 13 段原文不同，其中 11 段在忽略标点、大小写和空格等差异后仍有变化。没有人工校正稿，这些差异不能用于判定哪版更准确。当前结果也不能推广到其他硬件和输入。
 

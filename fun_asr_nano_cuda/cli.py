@@ -5,15 +5,11 @@ import sys
 from unittest.mock import patch
 
 from . import transcribe
-from .cuda import UNSUPPORTED
+from .cuda import RETRY_IMPORT, RETRY_LOADER, UNSUPPORTED
 
 
 def eligible(args):
-    return (
-        sys.platform == "win32"
-        and args.device != "cpu"
-        and (args.batch_size is None or 2 <= args.batch_size <= 16)
-    )
+    return args.device != "cpu" and (args.batch_size is None or 2 <= args.batch_size <= 16)
 
 
 def run(argv):
@@ -27,14 +23,28 @@ def run(argv):
 def dispatch(args, argv):
     if args.engine != "standard" and eligible(args):
         worker = [sys.executable, "-B", "-X", "utf8", "-m", "fun_asr_nano_cuda.cuda.worker"]
-        code = subprocess.call([*worker, *argv])
+        # Imports and model registries cannot reliably be reset in the same interpreter.
+        # A worker can request each narrower retry only once, before any file is written.
+        disabled = set(args.disable)
+        extra = []
+        while True:
+            code = subprocess.call([*worker, *extra, *argv])
+            feature = {RETRY_IMPORT: "lazy-import", RETRY_LOADER: "fast-load"}.get(code)
+            if feature is None:
+                break
+            if feature in disabled:
+                code = UNSUPPORTED
+                break
+            disabled.add(feature)
+            extra.extend(["--disable", feature])
+            print(f"停用 {feature}，保留其余 CUDA 优化并重新初始化。", file=sys.stderr)
         if code != UNSUPPORTED:
             return code
         if args.engine == "fast":
             return 1
         print("加速路径不适用，重新使用标准路径。", file=sys.stderr)
     elif args.engine == "fast":
-        raise ValueError("fast 需要 Windows、CUDA 和 2 到 16 的批大小。")
+        raise ValueError("fast 需要支持原生 BF16 的 NVIDIA CUDA 环境和 2 到 16 的批大小上限。")
     transcribe.standard(args)
     return 0
 

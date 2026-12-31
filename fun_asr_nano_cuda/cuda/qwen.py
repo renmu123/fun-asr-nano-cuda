@@ -207,10 +207,3 @@ class NanoQwen(nn.Module):
                 mask = mask & torch.ones(t, t, device=x.device, dtype=torch.bool).tril()
         y = self.model(x, mask, position_ids, past_key_values)
         return SimpleNamespace(logits=self.lm_head(y[:, -1:]), past_key_values=past_key_values)
-
-    def generate(self, **kw):
-        from .decode import generate
-
-        ids = generate(self, **kw)
-        torch.cuda.empty_cache()
-        return ids

@@ -4,13 +4,12 @@ from io import StringIO
 import os
 from pathlib import Path
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from fun_asr_nano_cuda import cli
-from fun_asr_nano_cuda.cuda import worker, startup, Unsupported, UNSUPPORTED
+from fun_asr_nano_cuda.cuda import worker, Unsupported, UNSUPPORTED, RETRY_IMPORT, RETRY_LOADER
 
 
 class RoutingTests(unittest.TestCase):
@@ -48,6 +47,25 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(cli.run(argv), 9)
         self.standard.assert_not_called()
 
+    def test_partial_retries_keep_fast_decoder_and_original_options(self):
+        self.call.side_effect = [RETRY_IMPORT, RETRY_LOADER, 0]
+        argv = [str(self.source), "--engine", "fast", "--disable", "attention"]
+        self.assertEqual(cli.run(argv), 0)
+        commands = [c.args[0] for c in self.call.call_args_list]
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            self.assertEqual(command[-len(argv) :], argv)
+        self.assertIn("lazy-import", commands[1])
+        self.assertNotIn("fast-load", commands[1])
+        self.assertIn("fast-load", commands[2])
+        self.standard.assert_not_called()
+
+    def test_bad_import_cannot_loop(self):
+        self.call.return_value = RETRY_IMPORT
+        self.assertEqual(cli.run([str(self.source)]), 0)
+        self.assertEqual(self.call.call_count, 2)
+        self.standard.assert_called_once()
+
     def test_offline_scope_and_no_retry_on_success(self):
         self.enterContext(patch.object(cli, "eligible", return_value=True))
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE="0"))
@@ -80,13 +98,10 @@ class FastBatchTests(unittest.TestCase):
         self.assertEqual(list(map(len, plan)), [16] * 103 + [7])
 
     def test_only_supported_groups(self):
-        for count, width in [(1, 16), (17, 16), (3, 1), (32, 32)]:
+        for count, width in [(3, 1), (32, 32)]:
             with self.subTest(count=count, width=width), self.assertRaises(Unsupported):
                 worker.batch_plan([(i, i + 1) for i in range(count)], width)
 
-    def test_environment_mismatch_skips_torch_import(self):
-        with patch.object(startup, "supported", return_value=False):
-            before = list(sys.meta_path)
-            with self.assertRaises(Unsupported):
-                startup.load_torch()
-            self.assertEqual(before, sys.meta_path)
+    def test_last_single_segment_does_not_discard_previous_batches(self):
+        self.assertEqual(worker.batch_plan([(0, 500)], 16), [[0]])
+        self.assertEqual(worker.batch_plan([(0, 3)] * 17, 16), [list(range(16)), [16]])

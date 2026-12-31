@@ -1,0 +1,58 @@
+"""Capability decisions that do not require importing a CUDA runtime."""
+from dataclasses import dataclass, field
+from collections import Counter
+import sys
+
+
+def architecture(capability, supported):
+    major, minor = capability
+    sm = major * 10 + minor
+    if major < 8 or sm not in supported:
+        raise ValueError(f"NVRTC 无法为 sm_{sm} 生成原生 BF16 代码")
+    return f"sm_{sm}"
+
+
+def attention_allowed(backend, batch, prompt, capacity, padded):
+    if padded or (batch, prompt, capacity) != (10, 65, 192):
+        return False
+    # Missing precision controls mean we cannot establish the reduction contract.
+    reduction = getattr(backend, "fp16_bf16_reduction_math_sdp_allowed", None)
+    math_enabled = getattr(backend, "math_sdp_enabled", None)
+    return (
+        callable(reduction)
+        and not reduction()
+        and getattr(getattr(backend, "matmul", None), "allow_tf32", True) is False
+        and callable(math_enabled)
+        and math_enabled()
+    )
+
+
+@dataclass
+class Runtime:
+    disabled: set[str] = field(default_factory=set)
+    used: Counter = field(default_factory=Counter)
+    verified: set[tuple] = field(default_factory=set)
+
+    def skip(self, feature, reason):
+        if feature not in self.disabled:
+            self.disabled.add(feature)
+            print(f"停用 {feature}，其余优化继续使用。原因：{reason}", file=sys.stderr)
+
+    def optional(self, name, factory, shape, check):
+        if name in self.disabled:
+            return None
+        try:
+            module = factory()
+            key = (name, shape)
+            if key not in self.verified:
+                check(module)
+                self.verified.add(key)
+            self.used[name] += 1
+            return module
+        except (OSError, ImportError, AttributeError, RuntimeError, ValueError) as exc:
+            self.skip(name, exc)
+            return None
+
+    def summary(self):
+        labels = (("graph", "CUDA Graph"), ("fused", "融合算子"), ("attention", "自定义 Attention"))
+        return "，".join(f"{label} {self.used[key]} 批" for key, label in labels)

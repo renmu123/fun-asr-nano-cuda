@@ -1,28 +1,33 @@
 """Disposable worker. Only this process changes PyTorch's import behavior."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import sys
 import tempfile
 
 from .. import transcribe as cli
-from . import Unsupported, UNSUPPORTED
-from .startup import load_torch, register_models
+from . import Unsupported, UNSUPPORTED, RETRY_IMPORT, RETRY_LOADER
+from .runtime import Runtime
+from .startup import load_torch, register_models, can_defer, check_device
 
 
 def batch_plan(ranges, width):
-    if not 2 <= width <= 16 or len(ranges) % width == 1:
-        raise Unsupported("单段或末批只有一段，需要标准生成路径")
+    if not 2 <= width <= 16:
+        raise Unsupported("加速解码需要 2 到 16 的批大小上限")
     order = sorted(range(len(ranges)), key=lambda i: ranges[i][1] - ranges[i][0])
     return [order[i : i + width] for i in range(0, len(order), width)]
 
 
 def recognize(torch, args, pcm, ranges, model):
     from ..batch import generate_batch, compact_alignment
+    from .decode import generate
 
     _, width = cli.decoding_options("cuda", args.batch_size)
     batches = batch_plan(ranges, width)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    print(f"CUDA Graph · BF16 · {len(ranges)} 段，{len(batches)} 批，上限 {width}", file=sys.stderr)
+    runtime = Runtime(set(args.disable))
+    generator = partial(generate, model.model.llm, runtime)
+    print(f"CUDA · BF16 · {len(ranges)} 段，{len(batches)} 批，上限 {width}", file=sys.stderr)
     results = [None] * len(ranges)
     done = 0
     with torch.cuda.stream(stream):
@@ -35,40 +40,109 @@ def recognize(torch, args, pcm, ranges, model):
                 args.hotword,
                 "bf16",
                 align_result=compact_alignment,
+                generate=generator,
             )
             for i, output in zip(ids, outputs, strict=True):
                 results[i] = output
             done += len(ids)
             print(f"已识别 {done}/{len(ranges)} 段", file=sys.stderr, flush=True)
         stream.synchronize()
+    print(runtime.summary(), file=sys.stderr)
     return cli.assemble(ranges, results, "json" in args.outputs)
+
+
+class Retry(Exception):
+    def __init__(self, code, reason):
+        self.code = code
+        super().__init__(str(reason))
+
+
+def standard_load(args):
+    # Keep the optimized decoder even when binding weights through FunASR.
+    from .qwen import Settings
+
+    root = args.model_dir or cli.cached_model_dir(cli.ASR, args.offline, args.cache_dir)
+    Settings.from_pretrained(root / "Qwen3-0.6B")
+    args.model_dir = root
+    model = cli.load_asr("cuda", args)
+    llm = model.model.llm
+    cfg = llm.config
+    allowed = {"bos_token_id", "eos_token_id", "_from_model_config", "transformers_version"}
+    if (
+        cfg.model_type != "qwen3"
+        or cfg._attn_implementation != "sdpa"
+        or llm.model.has_sliding_layers
+        or (
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+        )
+        != (16, 8, 128, 28, 1024)
+        or llm.generation_config.eos_token_id != cfg.eos_token_id
+        or not set(llm.generation_config.to_diff_dict()).issubset(allowed)
+    ):
+        raise Unsupported("标准加载的 Qwen3 配置与加速解码不兼容")
+    return model
 
 
 def infer(args):
     # The audio worker runs FFmpeg and then VAD. CUDA stays on the main thread.
     with tempfile.TemporaryFile() as pcm, ThreadPoolExecutor(max_workers=1) as pool:
         decoded = pool.submit(cli.decode, args.input, pcm)
-        torch = load_torch()
-        register_models()
-        from .model import load_model
-
+        fast_load = "fast-load" not in args.disable
+        # The general Transformers loader needs PyTorch's registration side effects.
+        lazy = fast_load and "lazy-import" not in args.disable and can_defer()
+        try:
+            torch = load_torch(lazy)
+        except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as error:
+            if lazy:
+                raise Retry(RETRY_IMPORT, error) from error
+            raise
+        check_device(torch)
+        print(
+            f"{torch.cuda.get_device_name()} · PyTorch {torch.__version__} · "
+            f"{'延迟导入' if lazy else '常规导入'} · {'快速加载' if fast_load else '标准加载'}",
+            file=sys.stderr,
+        )
+        if fast_load:
+            try:
+                register_models()
+            except (
+                Unsupported,
+                ImportError,
+                AttributeError,
+                TypeError,
+                RuntimeError,
+                ValueError,
+            ) as error:
+                raise Retry(RETRY_LOADER, error) from error
         size = decoded.result()
         vad = cli.load_model(cli.VAD, "cpu", args, max_single_segment_time=20000)
-        root = args.model_dir or cli.cached_model_dir(cli.ASR, args.offline, args.cache_dir)
         detection = None
 
         def start_vad():
             nonlocal detection
             detection = pool.submit(list, cli.speech_ranges(pcm, size, vad))
 
-        previous = sys.getswitchinterval()
-        try:
-            sys.setswitchinterval(0.0005)
-            model = load_model(root, start_vad)
-        finally:
-            sys.setswitchinterval(previous)
+        if fast_load:
+            root = args.model_dir or cli.cached_model_dir(cli.ASR, args.offline, args.cache_dir)
+            previous = sys.getswitchinterval()
+            try:
+                from .model import load_model
+
+                sys.setswitchinterval(0.0005)
+                model = load_model(root, start_vad)
+            except (AttributeError, TypeError, ImportError, NotImplementedError) as error:
+                raise Retry(RETRY_LOADER, error) from error
+            finally:
+                sys.setswitchinterval(previous)
+        else:
+            model = standard_load(args)
+            start_vad()
         if detection is None:
-            raise Unsupported("模型构建流程与已验证版本不匹配")
+            raise Retry(RETRY_LOADER, "模型构建流程与快速加载路径不匹配")
         ranges = detection.result()
         if not ranges:
             raise RuntimeError("未检测到人声，未写入字幕。")
@@ -79,6 +153,9 @@ def main():
     args = cli.parse_args()
     try:
         cues, segments = infer(args)
+    except Retry as exc:
+        print(f"初始化需要兼容模式：{exc}", file=sys.stderr)
+        return exc.code
     except (
         Unsupported,
         ImportError,
