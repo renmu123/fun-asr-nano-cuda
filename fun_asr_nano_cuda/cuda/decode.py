@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from .. import MAX_BATCH_SIZE
 from . import kernels, Unsupported
 from .qwen import apply_rotary_pos_emb
 from .runtime import attention_allowed
@@ -13,9 +14,10 @@ from .verify import check_fused, check_attention
 
 def capacity_for(llm, b, length, limit):
     cfg = llm.config
-    # Two BF16 states per layer and position. Bound the static part to 300 MiB.
+    # Two BF16 states per layer and position. Grow the budget for wide batches
+    # so increasing parallelism cannot shrink the cache below the prompt.
     bytes_per_position = b * cfg.num_hidden_layers * 2 * cfg.num_key_value_heads * cfg.head_dim * 2
-    budget = (300 * 2**20) // bytes_per_position
+    budget = max(300 * 2**20, b * 20 * 2**20) // bytes_per_position
     return min(length + limit - 1, (min(3 * length, budget) // 8) * 8)
 
 
@@ -76,29 +78,31 @@ def next_token(ops, attention, llm, token, positions, offset, past, mask):
     return llm.lm_head(h)[:, 0].argmax(-1, keepdim=True)
 
 
-def backend_context(padded):
+def backend_context(efficient):
     cuda = torch.backends.cuda
     math_enabled = getattr(cuda, "math_sdp_enabled", None)
     if not callable(math_enabled) or not math_enabled():
         return nullcontext()
-    # PyTorch uses efficient attention for padded sequences on the reference
-    # build. Keep math available when that backend cannot handle the layout.
+    # Keep math available when the efficient backend cannot handle the layout.
     allowed = [SDPBackend.MATH]
-    efficient_enabled = getattr(cuda, "mem_efficient_sdp_enabled", None)
-    if padded and callable(efficient_enabled) and efficient_enabled():
+    if efficient:
         allowed.insert(0, SDPBackend.EFFICIENT_ATTENTION)
     return sdpa_kernel(allowed)
 
 
-def execution_step(runtime, llm, token, positions, offset, past, valid, padded, prompt, layout):
+def execution_step(runtime, llm, token, positions, offset, past, valid, padded, layout):
     locations = torch.arange(valid.size(1), device=token.device)
     b, capacity = valid.shape
-    ops = attention = None
-    if b in (10, 16):
-        ops = runtime.optional("fused", kernels.fused, b, lambda mod: check_fused(mod, b, llm))
-    if attention_allowed(torch.backends.cuda, b, prompt, capacity, padded):
+    ops = runtime.optional("fused", kernels.fused, b, lambda mod: check_fused(mod, b, llm))
+    # Replace Math SDPA only. Preserve the native efficient path for padded
+    # prompts when enabled. Our kernel also accepts left padding in math mode.
+    enabled = getattr(torch.backends.cuda, "mem_efficient_sdp_enabled", None)
+    efficient = padded and callable(enabled) and enabled()
+    attention = None
+    if not efficient and attention_allowed(torch.backends.cuda, b, capacity):
         attention = runtime.optional(
-            "attention", kernels.attention, capacity, lambda mod: check_attention(mod, token.device)
+            "attention", kernels.attention, (b, capacity),
+            lambda mod: check_attention(mod, token.device, b, capacity),
         )
 
     def step():
@@ -106,7 +110,7 @@ def execution_step(runtime, llm, token, positions, offset, past, valid, padded, 
         return next_token(ops, attention, llm, token, positions, offset, past, mask)
 
     def eager():
-        with backend_context(padded):
+        with backend_context(efficient):
             return step()
 
     if "graph" in runtime.disabled:
@@ -115,7 +119,7 @@ def execution_step(runtime, llm, token, positions, offset, past, valid, padded, 
         runtime.skip("graph", "当前 PyTorch 没有 CUDA Graph 接口")
         return eager
 
-    with backend_context(padded):
+    with backend_context(efficient):
         # Warm-up only touches the current position, so replay and eager decode
         # can start at the same offset after a failed capture.
         for _ in range(2):
@@ -153,9 +157,8 @@ def execution_step(runtime, llm, token, positions, offset, past, valid, padded, 
 
 def prepare_step(runtime, llm, token, position_ids, past, mask, capacity, padded):
     b, s = mask.shape
-    # Only the custom attention kernel depends on the exact prompt length.
-    # The other graphs use a device-side offset and a fixed-size KV mask.
-    layout = (b, capacity, padded, s if b == 10 else None)
+    # Both attention paths read a device-side offset and a fixed-size KV mask.
+    layout = (b, capacity, padded)
     previous = runtime.lookup_graph(layout)
     if previous is None:
         expand_cache(past, capacity)
@@ -163,7 +166,7 @@ def prepare_step(runtime, llm, token, position_ids, past, mask, capacity, padded
         offset = torch.full((1,), s, dtype=torch.long, device=token.device)
         valid = torch.ones((b, capacity), dtype=torch.bool, device=token.device)
         valid[:, :s].copy_(mask)
-        step = execution_step(runtime, llm, token, pos, offset, past, valid, padded, s, layout)
+        step = execution_step(runtime, llm, token, pos, offset, past, valid, padded, layout)
         return step, token, pos, offset, past, valid
 
     # A captured graph reads the original addresses. Restore the same values as
@@ -192,7 +195,7 @@ def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_ne
     x, mask, limit = inputs_embeds, attention_mask, max_new_tokens
     b, s, _ = x.shape
     if (
-        not 1 <= b <= 16
+        not 1 <= b <= MAX_BATCH_SIZE
         or mask.shape != (b, s)
         or not 1 < limit <= 512
         or pad_token_id != llm.config.eos_token_id

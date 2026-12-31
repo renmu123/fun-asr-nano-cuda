@@ -50,7 +50,8 @@ class BatchingTests(unittest.TestCase):
         )
         self.assertIsNone(cli.batch_size_arg("auto"))
         self.assertEqual(cli.batch_size_arg("1"), 1)
-        for value in ("0", "-1", "65"):
+        self.assertEqual(cli.batch_size_arg("128"), 128)
+        for value in ("0", "-1", "129"):
             with self.assertRaises(cli.argparse.ArgumentTypeError):
                 cli.batch_size_arg(value)
 

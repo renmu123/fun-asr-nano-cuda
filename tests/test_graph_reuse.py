@@ -8,6 +8,54 @@ from unittest.mock import patch
 
 @unittest.skipUnless(os.environ.get("FUN_ASR_TEST_CUDA") == "1", "requires FUN_ASR_TEST_CUDA=1")
 class GraphReuseTests(unittest.TestCase):
+    def test_custom_attention_replays_changed_prompt_and_padding(self):
+        import torch
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from torch.nn.functional import scaled_dot_product_attention
+        from fun_asr_nano_cuda.cuda import decode, verify
+        from fun_asr_nano_cuda.cuda.runtime import Runtime
+
+        sample = verify.sample_factory("cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+
+        def probe(ops, attention, llm, token, pos, offset, past, mask):
+            layer = past.layers[0]
+            # A decode step appends one token before reading the inclusive mask.
+            layer.keys.index_copy_(2, offset, next_key)
+            layer.values.index_copy_(2, offset, next_value)
+            return attention.forward(query, layer.keys, layer.values, mask)
+
+        with (
+            torch.inference_mode(),
+            torch.cuda.stream(stream),
+            sdpa_kernel(SDPBackend.MATH),
+            patch.object(decode, "next_token", probe),
+        ):
+            for batch in (3, 10, 37):
+                runtime = Runtime({"fused"})
+                query = sample(batch, 8, 2, 128)
+                next_key, next_value = (sample(batch, 8, 1, 128) for _ in range(2))
+                for length in (24, 23):
+                    keys, values = (sample(batch, 8, length, 128) for _ in range(2))
+                    mask = torch.ones(batch, length, device="cuda", dtype=torch.long)
+                    mask[::2, :length % 5 + 1] = 0
+                    expected = scaled_dot_product_attention(
+                        query,
+                        torch.cat([keys, next_key], dim=2),
+                        torch.cat([values, next_value], dim=2),
+                        attn_mask=torch.nn.functional.pad(mask, (0, 1), value=1)[:, None, None, :].bool(),
+                    )
+                    past = SimpleNamespace(layers=[SimpleNamespace(keys=keys, values=values)])
+                    step = decode.prepare_step(
+                        runtime, None, mask[:, -1:].clone(), mask.cumsum(1) - 1, past, mask, 68, True
+                    )[0]
+                    torch.testing.assert_close(
+                        step(), expected, rtol=torch.finfo(torch.bfloat16).eps, atol=1e-5
+                    )
+                self.assertEqual(runtime.used["attention"], 2)
+                self.assertEqual(runtime.used["graph-reuse"], 1)
+
     def test_replay_replaces_prompt_and_clears_every_unused_slot(self):
         import torch
 

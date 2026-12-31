@@ -18,8 +18,8 @@ __device__ __forceinline__ float norm(float x, float scale, B w) {
     return rnd(rnd(x*scale)*fp(w));
 }
 
-// One block per row. Reproduce ATen float mean's four-way vector load and
-// reduction order for rows of width 1024 and batch sizes 8..16.
+// One block per row. Use four-way vector loads and more reduction lanes
+// for small batches; the host verifies each width against the native op.
 extern "C" __global__ void add_norm(const B* x, const B* delta, const B* weight,
                                    B* residual, B* out, float eps) {
     __shared__ float part[1024];
@@ -33,7 +33,7 @@ extern "C" __global__ void add_norm(const B* x, const B* delta, const B* weight,
         part[4*t+i]=__fmul_rn(r[i],r[i]);
     }
     __syncthreads();
-    int w = gridDim.x==16 ? 32 : 64;
+    int w = gridDim.x>=16 ? 32 : 64;
     float s=0.f;
     if (t<w) {
         #pragma unroll

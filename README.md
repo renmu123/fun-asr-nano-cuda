@@ -32,6 +32,12 @@ $media = ".\example.mp4"
 # 已有本地权重时，明确要求使用加速路径
 & $python -m fun_asr_nano_cuda $media --offline --engine fast --batch-size 16 --model-dir ".\models\Nano" --vad-model-dir ".\models\VAD" -o ".\outputs\fast.srt" -o ".\outputs\fast.json"
 
+# 手动扩大两阶段的批次，建议先在短样本上确认显存余量
+& $python -m fun_asr_nano_cuda $media --offline --engine fast --batch-size 64 -o ".\outputs\wide.srt"
+
+# 声学编码每批最多 64 段，Qwen3 每次解码最多 16 段
+& $python -m fun_asr_nano_cuda $media --offline --engine fast --encoder-batch-size 64 --batch-size 16 -o ".\outputs\split.srt"
+
 # 使用标准批处理，对照同一输入
 & $python -m fun_asr_nano_cuda $media --offline --engine standard --device cuda --batch-size 16 -o ".\outputs\standard.srt"
 
@@ -48,11 +54,16 @@ $media = ".\example.mp4"
 
 | 参数 | 行为 |
 | --- | --- |
-| `--engine auto` | 默认。先尝试局部回退。若无法完成 CUDA 解码且尚未写文件，再使用标准路径。CPU 和显式批大小 1 或超过 16 时直接使用标准路径。 |
+| `--engine auto` | 默认。先尝试局部回退。若无法完成 CUDA 解码且尚未写文件，再使用标准路径。CPU 和显式批大小 1 直接使用标准路径。显式设置独立编码批次时要求 CUDA 加速路径。 |
 | `--engine fast` | 要求使用 CUDA 加速解码器，允许单项优化停用。无法运行加速解码时返回非零状态。 |
 | `--engine standard` | 走标准加载和 Transformers 生成。批大小为 1 时直接调用 FunASR 的 `AutoModel.generate`。 |
 
-加速路径的批大小上限为 2 到 16，默认按可用显存选择。即使实际只有一段或最后一批只剩一段，仍可直接解码。终端会显示设备、导入和加载方式，以及实际使用 CUDA Graph、融合算子和自定义 Attention 的批次数。
+### 批大小
+
+- `--batch-size auto` 维持原有策略，模型加载后按可用显存选择，最高为 16。手动指定 2 到 128 可使用 CUDA 加速，支持任意整数以及只剩一段的尾批。
+- `--encoder-batch-size` 默认跟随解码批大小。手动指定时取 2 到 128，须大于或等于显式指定的解码批大小。解码为自动时，编码批大小也是解码的上限。此选项仅适用于 CUDA 加速路径。
+- 程序按语音时长稳定排序，每批做一次声学编码和音频适配。Qwen3 在该批内分组，按各组的实际长度重新左填充。CTC 按原始有效帧数对齐，最后恢复媒体顺序。两个上限不整除时，每个编码批次都可能有一个较小的解码组。
+- 更大的批次会增加显存占用，也可能改变文字和时间戳。显存不足时先降低较大的上限。需要可比的结果时固定两个批大小。终端分别显示两个阶段的批次数和解码使用 CUDA Graph、融合算子、自定义 Attention 的次数。
 
 ### 排查兼容性
 
@@ -66,8 +77,8 @@ $media = ".\example.mp4"
 | `fast-vad` | 在兼容的 CUDA FSMN 上启用快速分段。保留原始滤波器组，使用 CUDA 拼帧和归一化。关闭此项可单独对照 FunASR 分段，保留 CUDA 网络。 |
 | `graph` | CUDA Graph 接口缺失或捕获失败且流已安全退出捕获时，使用相同 KV 缓存逐步执行。 |
 | `graph-reuse` | 解码时仅保留上一批的图。兼容时重置输入和 KV 缓存后重放。关闭复用后仍可为每批单独捕获图。 |
-| `fused` | 批大小为 10 或 16 时尝试融合归一化、旋转位置编码和前馈计算。编译、加载或数值检查失败时使用 PyTorch 运算。 |
-| `attention` | 仅尝试批大小 10、提示长度 65、KV 容量 192、无填充且精度设置兼容的布局。其他布局和检查失败时使用 PyTorch SDPA。 |
+| `fused` | 按实际批大小验证并尝试融合归一化、旋转位置编码和前馈计算，包含尾批。编译、加载或数值检查失败时使用 PyTorch 运算。 |
+| `attention` | 逐词解码时按批大小和 KV 容量选择自定义 Math SDPA 算子。支持左右遮罩和 1 到 512 个缓存位置，每个线程最多处理 16 个位置。带左填充的输入优先沿用已启用的 PyTorch Efficient Attention。超出范围、精度设置不兼容或检查失败时使用 PyTorch SDPA。 |
 
 各项导入或加载重试最多一次，发生在独立进程中。写入输出后不重试。解码器在[非默认流中捕获 CUDA Graph](https://docs.pytorch.org/docs/2.9/notes/cuda.html#constraints)。自定义算子查询 [NVRTC 支持的架构](https://docs.nvidia.com/cuda/nvrtc/index.html) 并针对当前 GPU 的 SM 编译。Windows 和 Linux 分别查找对应的运行库。自定义算子在首次使用相应形状前，使用独立随机数生成器构造样本，对照当前 PyTorch 的 BF16 结果。小样本比对不能保证所有输入都相同，[SDPA 后端](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)也可能影响浮点结果。
 
@@ -83,14 +94,14 @@ $media = ".\example.mp4"
 
 完整转写实测环境为 Windows 11、RTX 5070 Ti、Python 3.13.5 和 PyTorch 2.9.1+cu128。两套 CUDA 源码还通过了 SM 80、86、87、89、90、100、101、120 的 NVRTC 编译检查。其他显卡、Linux 和其他 PyTorch 版本尚未完成真机转写验证。
 
-在一条约 123 分钟的直播回放上，批大小上限为 16 时共检测到 1,655 段语音，104 批中 73 批可复用上一批的图。启用 CUDA 语音检测和图复用后，切分区间以及 SRT、VTT 和完整 JSON 均与此前的加速版一致。缓存图会增加显存占用，CUDA 和主机上的浮点结果也可能影响其他录音的语音边界。对照时可使用 `--engine fast --disable cuda-vad --disable graph-reuse`，并保持其余参数相同。
+对约 123 分钟的直播回放进行实测。编码和解码均为 16 时，104 批中 73 批复用上一批的图，104 批使用融合算子，84 批使用自定义 Attention。与改动前的加速版（`d8a21e5`）对比，SRT、VTT 和完整 JSON 逐字节一致。
 
-整理前的两组同批对照均以 16 段为上限。短视频 26 段的 SRT 和完整 JSON 逐字节一致。长视频 1,655 段中有 13 段原文不同，其中 11 段在忽略标点、大小写和空格等差异后仍有变化。没有人工校正稿，这些差异不能用于判定哪版更准确。当前结果也不能推广到其他硬件和输入。
+同一输入将两个批大小都调至 128 后，1,655 个语音区间不变，其中 55 段原文发生变化。保持解码批大小为 16、只扩大编码批次也可能改变文字。没有人工校正稿，无法据此判断哪版更准确。自定义 Attention 的设备自检使用 BF16 相对容差 `1/128` 和绝对容差 `1e-5`，其他融合算子仍检查 BF16 样本相等。可使用 `--disable attention` 单独对照原生 SDPA。
 
 ```powershell
 & $python -m unittest discover -s tests -v
 
-# 可选的真机图复用和 VAD 拼帧检查，无需下载模型
+# 可选的 CUDA 算子、独立组批、图复用和 VAD 拼帧检查，无需下载模型
 $env:FUN_ASR_TEST_CUDA = "1"
 & $python -m unittest discover -s tests -v
 ```

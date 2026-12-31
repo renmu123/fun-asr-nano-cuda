@@ -6,7 +6,8 @@ import os
 import math
 import sys
 import torch
-from .runtime import architecture
+from .. import MAX_BATCH_SIZE
+from .runtime import MAX_ATTENTION_SLOTS, architecture
 
 SCALE = 128**-0.5
 P, U, I, C, Z = c.c_void_p, c.c_uint, c.c_int, c.c_char_p, c.c_size_t
@@ -122,7 +123,7 @@ class Fused(Module):
 
     def add_norm(self, x, delta, norm):
         b = x.shape[0]
-        if not 8 <= b <= 16:
+        if not 1 <= b <= MAX_BATCH_SIZE:
             raise ValueError("batch outside supported reduction layout")
         self.require(1024 * b, x, delta)
         self.require(1024, norm.weight)
@@ -132,7 +133,7 @@ class Fused(Module):
 
     def qk_cache(self, q, k, v, attn, cos, sin, offset, slots):
         b = q.shape[0]
-        if not 8 <= b <= 16 or attn.q_norm.variance_epsilon != attn.k_norm.variance_epsilon:
+        if not 1 <= b <= MAX_BATCH_SIZE or attn.q_norm.variance_epsilon != attn.k_norm.variance_epsilon:
             raise ValueError("unexpected Q/K layout")
         self.require(b * 2048, q)
         self.require(b * 1024, k, v)
@@ -183,22 +184,29 @@ class Attention(Module):
     filename = "attention.cu"
 
     def forward(self, q, k, v, mask):
+        if k.ndim != 4:
+            raise ValueError("expected four-dimensional KV cache")
+        b, _, cap, _ = k.shape
         if (
-            q.shape != (10, 8, 2, 128)
-            or k.shape != (10, 8, 192, 128)
+            not 1 <= b <= MAX_BATCH_SIZE
+            or not 1 <= cap <= MAX_ATTENTION_SLOTS
+            or q.shape != (b, 8, 2, 128)
+            or k.shape != (b, 8, cap, 128)
             or v.shape != k.shape
-            or mask.shape != (10, 1, 1, 192)
+            or mask.shape != (b, 1, 1, cap)
         ):
             raise ValueError("unsupported attention shape")
-        self.require(80 * 256, q)
-        self.require(80 * 192 * 128, k, v)
-        self.require(1920, mask, dtype=torch.bool)
-        logits = q.new_empty((10, 8, 2, 192), dtype=torch.float32)
+        heads = b * 8
+        tiles = (cap + 7) // 8
+        self.require(heads * 256, q)
+        self.require(heads * cap * 128, k, v)
+        self.require(b * cap, mask, dtype=torch.bool)
+        logits = q.new_empty((b, 8, 2, cap), dtype=torch.float32)
         p = torch.empty_like(logits)
         out = torch.empty_like(q)
-        self.run("qk", 1920, 128, q, k, logits, math.sqrt(SCALE))
-        self.run("probabilities", 80, 64, logits, mask, p)
-        self.run("pv", 320, 128, p, v, out)
+        self.run("qk", heads * tiles, 128, q, k, logits, math.sqrt(SCALE), cap, tiles)
+        self.run("probabilities", heads, 64, logits, mask, p, cap)
+        self.run("pv", heads * 4, 128, p, v, out, cap)
         return out
 
 

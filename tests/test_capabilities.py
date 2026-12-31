@@ -67,21 +67,17 @@ class CapabilityTests(unittest.TestCase):
             math_sdp_enabled=lambda: True,
             fp16_bf16_reduction_math_sdp_allowed=lambda: False,
         )
-        self.assertTrue(attention_allowed(cuda, 10, 65, 192, False))
-        for args in [
-            (16, 65, 192, False),
-            (10, 64, 192, False),
-            (10, 65, 192, True),
-            (10, 65, 160, False),
-        ]:
+        for args in [(1, 1), (7, 71), (16, 96), (33, 128), (64, 224), (128, 512)]:
+            self.assertTrue(attention_allowed(cuda, *args))
+        for args in [(0, 24), (129, 32), (3, 0), (32, 513)]:
             self.assertFalse(attention_allowed(cuda, *args))
         cuda.matmul.allow_tf32 = True
-        self.assertFalse(attention_allowed(cuda, 10, 65, 192, False))
+        self.assertFalse(attention_allowed(cuda, 32, 96))
         cuda.matmul.allow_tf32 = False
         with patch.object(cuda, "math_sdp_enabled", None):
-            self.assertFalse(attention_allowed(cuda, 10, 65, 192, False))
+            self.assertFalse(attention_allowed(cuda, 32, 96))
         del cuda.fp16_bf16_reduction_math_sdp_allowed
-        self.assertFalse(attention_allowed(cuda, 10, 65, 192, False))
+        self.assertFalse(attention_allowed(cuda, 32, 96))
 
 
 class RuntimeTests(unittest.TestCase):
@@ -90,7 +86,7 @@ class RuntimeTests(unittest.TestCase):
         self.enterContext(redirect_stderr(StringIO()))
 
     def test_graph_reuse_counts_only_active_kernels(self):
-        layout, state = (16, 80, False, None), object()
+        layout, state = (16, 80, False), object()
         self.runtime.remember_graph(layout, state, fused=True, attention=False)
         self.assertIs(self.runtime.lookup_graph(layout), state)
         self.assertEqual(self.runtime.used, {"graph": 1, "graph-reuse": 1, "fused": 1})
@@ -98,16 +94,14 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(self.runtime.lookup_graph(layout))
 
     def test_changed_graph_layout_evicts_previous_batch(self):
-        layout = (16, 80, False, None)
-        for other in ((16, 80, True, None), (16, 88, False, None), (7, 80, False, None)):
+        layout = (16, 80, False)
+        for other in ((16, 80, True), (16, 88, False), (7, 80, False)):
             self.runtime.remember_graph(layout, object(), fused=True, attention=False)
             self.assertIsNone(self.runtime.lookup_graph(other))
             self.assertIsNone(self.runtime.lookup_graph(layout))
 
     def test_graph_can_be_discarded_before_growing_kv(self):
-        layout = (10, 192, False, 65)
-        self.runtime.remember_graph(layout, object(), fused=True, attention=True)
-        self.assertIsNone(self.runtime.lookup_graph((10, 192, False, 64)))
+        layout = (32, 96, False)
         self.runtime.remember_graph(layout, object(), fused=True, attention=True)
         self.runtime.drop_graph()
         self.assertIsNone(self.runtime.lookup_graph(layout))
@@ -130,7 +124,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_failed_numeric_probe_disables_only_one_module(self):
         failed = Mock(side_effect=ValueError("mismatch"))
-        self.assertIsNone(self.runtime.optional("attention", Mock(), 192, failed))
+        self.assertIsNone(self.runtime.optional("attention", Mock(), (32, 96), failed))
         self.assertEqual(self.runtime.disabled, {"attention"})
         fused = object()
         self.assertIs(self.runtime.optional("fused", lambda: fused, 16, Mock()), fused)
@@ -139,7 +133,7 @@ class RuntimeTests(unittest.TestCase):
     def test_verify_once_per_layout(self):
         probe = Mock()
         module = object()
-        for width in (16, 16, 10, 16):
+        for width in (32, 32, 11, 32):
             self.runtime.optional("fused", lambda: module, width, probe)
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(self.runtime.used["fused"], 4)

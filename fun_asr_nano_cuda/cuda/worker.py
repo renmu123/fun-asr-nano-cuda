@@ -5,15 +5,15 @@ import sys
 import tempfile
 from time import perf_counter
 
-from .. import transcribe as cli
+from .. import MAX_BATCH_SIZE, transcribe as cli
 from . import Unsupported, UNSUPPORTED, RETRY_IMPORT, RETRY_LOADER
 from .runtime import Runtime
 from .startup import load_torch, register_models, can_defer, check_device
 
 
 def batch_plan(ranges, width):
-    if not 2 <= width <= 16:
-        raise Unsupported("加速解码需要 2 到 16 的批大小上限")
+    if not 2 <= width <= MAX_BATCH_SIZE:
+        raise Unsupported(f"加速解码需要 2 到 {MAX_BATCH_SIZE} 的批大小上限")
     order = sorted(range(len(ranges)), key=lambda i: ranges[i][1] - ranges[i][0])
     return [order[i : i + width] for i in range(0, len(order), width)]
 
@@ -23,12 +23,21 @@ def recognize(torch, args, pcm, ranges, model):
     from .decode import generate
 
     _, width = cli.decoding_options("cuda", args.batch_size)
-    batches = batch_plan(ranges, width)
+    if width < 2:
+        raise Unsupported("设备可用显存不足以自动启用 CUDA 批处理")
+    encoder_width = args.encoder_batch_size or width
+    width = min(width, encoder_width)
+    batches = batch_plan(ranges, encoder_width)
+    decode_count = sum((len(ids) + width - 1) // width for ids in batches)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     runtime = Runtime(set(args.disable))
     generator = partial(generate, model.model.llm, runtime)
-    print(f"CUDA · BF16 · {len(ranges)} 段，{len(batches)} 批，上限 {width}", file=sys.stderr)
+    print(
+        f"CUDA · BF16 · {len(ranges)} 段，声学编码 {len(batches)} 批，上限 {encoder_width}，"
+        f"解码 {decode_count} 批，上限 {width}",
+        file=sys.stderr,
+    )
     results = [None] * len(ranges)
     done = 0
     with torch.cuda.stream(stream):
@@ -42,6 +51,7 @@ def recognize(torch, args, pcm, ranges, model):
                 "bf16",
                 align_result=compact_alignment,
                 generate=generator,
+                decode_width=width,
             )
             for i, output in zip(ids, outputs, strict=True):
                 results[i] = output

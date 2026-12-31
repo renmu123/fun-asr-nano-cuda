@@ -28,11 +28,34 @@ class RoutingTests(unittest.TestCase):
             ["--engine", "standard"],
             ["--device", "cpu"],
             ["--batch-size", "1"],
-            ["--batch-size", "32"],
         ):
             self.assertEqual(cli.run([str(self.source), *flag]), 0)
-        self.assertEqual(self.standard.call_count, 4)
+        self.assertEqual(self.standard.call_count, 3)
         self.call.assert_not_called()
+
+    def test_wide_batches_and_separate_encoder_reach_worker(self):
+        for extra in (
+            ["--batch-size", "37"],
+            ["--batch-size", "128", "--engine", "fast"],
+            ["--batch-size", "32", "--encoder-batch-size", "96"],
+        ):
+            argv = [str(self.source), *extra]
+            self.assertEqual(cli.run(argv), 0)
+            self.assertEqual(self.call.call_args.args[0][-len(argv):], argv)
+        self.assertEqual(self.call.call_count, 3)
+        self.standard.assert_not_called()
+
+    def test_invalid_encoder_width_never_runs(self):
+        for extra in (
+            ["--batch-size", "32", "--encoder-batch-size", "17"],
+            ["--encoder-batch-size", "1"],
+            ["--encoder-batch-size", "129"],
+            ["--engine", "standard", "--encoder-batch-size", "32"],
+        ):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                cli.run([str(self.source), *extra])
+        self.call.assert_not_called()
+        self.standard.assert_not_called()
 
     def test_retry_only_when_unsupported(self):
         self.enterContext(patch.object(cli, "eligible", return_value=True))
@@ -115,12 +138,16 @@ class FastBatchTests(unittest.TestCase):
             worker.batch_plan([(0, 55), (60, 90), (100, 130), (170, 200)], 2), [[1, 2], [3, 0]]
         )
 
-    def test_live_layout(self):
-        plan = worker.batch_plan([(i, i + 1) for i in range(1655)], 16)
-        self.assertEqual(list(map(len, plan)), [16] * 103 + [7])
+    def test_arbitrary_batch_and_tail_sizes(self):
+        for width in (2, 9, 17, 32, 51, 64, 128):
+            for tail in (0, 1, width - 1):
+                n = 3 * width + tail
+                plan = worker.batch_plan([(i, i + 1) for i in range(n)], width)
+                self.assertEqual(list(map(len, plan)), [width] * 3 + ([tail] if tail else []))
+                self.assertEqual([i for group in plan for i in group], list(range(n)))
 
     def test_only_supported_groups(self):
-        for count, width in [(3, 1), (32, 32)]:
+        for count, width in [(3, 1), (32, 129)]:
             with self.subTest(count=count, width=width), self.assertRaises(Unsupported):
                 worker.batch_plan([(i, i + 1) for i in range(count)], width)
 

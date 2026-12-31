@@ -54,12 +54,19 @@ def check_fused(ops, batch, llm):
     check_equal("SiLU", F.silu(gate) * up, ops.silu_mul(gate, up))
 
 
-def check_attention(op, device):
+def check_attention(op, device, batch, capacity):
     sample = sample_factory(device)
-    q = sample(10, 8, 2, 128)
-    k, v = sample(10, 8, 192, 128), sample(10, 8, 192, 128)
-    valid = torch.arange(192, device=device)
-    mask = (valid < (66 + 13 * torch.arange(10, device=device))[:, None])[:, None, None, :]
+    q = sample(batch, 8, 2, 128)
+    k, v = (sample(batch, 8, capacity, 128) for _ in range(2))
+    slots = torch.arange(capacity, device=device)
+    rows = torch.arange(batch, device=device)[:, None]
+    end = capacity - rows % max(1, capacity // 2)
+    valid = (slots >= rows % 3) & (slots < end)
+    mask = valid[:, None, None, :]
     with sdpa_kernel(SDPBackend.MATH):
         expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=128**-0.5)
-    check_equal("Math SDPA", expected, op.forward(q, k, v, mask))
+    # The reduction order used by the native GEMMs can change with the
+    # batch size. Allow one BF16 rounding step and FP32 noise near zero.
+    actual = op.forward(q, k, v, mask)
+    if not torch.allclose(expected, actual, rtol=torch.finfo(torch.bfloat16).eps, atol=1e-5):
+        raise ValueError("Attention 与 Math SDPA 的差异超出 BF16 容差")

@@ -73,7 +73,8 @@ def compact_alignment(model, frames, response):
 
 @torch.inference_mode()
 def generate_batch(
-    auto, audio, language, hotwords, dtype, *, align_result=aligned_result, generate=None
+    auto, audio, language, hotwords, dtype, *, align_result=aligned_result, generate=None,
+    decode_width=None,
 ):
     """Use Nano's own frontend, prompt and alignment with a padded encoder/LLM pass."""
     model = auto.model
@@ -90,6 +91,26 @@ def generate_batch(
     lengths = torch.tensor([len(x) for x in features], dtype=torch.int32, device=device)
     encoded, lengths = model.encode(pad_sequence(features, batch_first=True).to(device), lengths)
     adapted, _ = model.audio_adaptor(encoded, lengths)
+    del features, contents
+
+    # Rebuild prompts per decode group. Slicing a mask padded to the encoder
+    # batch would change the decoder layout and waste KV slots on short groups.
+    width = decode_width or len(rows)
+    responses = []
+    for start in range(0, len(rows), width):
+        group = slice(start, start + width)
+        responses.extend(_decode_group(auto, rows[group], adapted[group], dtype, generate))
+    del adapted, rows
+    decoded, _ = model.ctc_decoder(encoded, lengths)
+    return [
+        align_result(model, decoded[i : i + 1, :n], text)
+        for i, (text, n) in enumerate(zip(responses, lengths.tolist(), strict=True))
+    ]
+
+
+def _decode_group(auto, rows, adapted, dtype, generate):
+    model = auto.model
+    device = adapted.device
 
     # For decoder-only generation left-pad the source prompts, without the
     # training label suffix. Transformers derives position IDs from this mask.
@@ -106,7 +127,7 @@ def generate_batch(
         mask[i, pad:] = 1
         embeds[i, start : start + count] = adapted[i, :count]
 
-    del adapted, tokens, sources, rows, features, contents, row
+    del tokens, sources
     with torch.autocast("cuda", dtype=precision, enabled=dtype == "bf16"):
         generator = llm.generate if generate is None else generate
         generated = generator(
@@ -115,9 +136,4 @@ def generate_batch(
             pad_token_id=llm.config.pad_token_id or llm.config.eos_token_id,
             max_new_tokens=auto.kwargs.get("max_length", 512),
         )
-    responses = auto.kwargs["tokenizer"].batch_decode(generated, skip_special_tokens=True)
-    decoded, _ = model.ctc_decoder(encoded, lengths)
-    return [
-        align_result(model, decoded[i : i + 1, :n], text)
-        for i, (text, n) in enumerate(zip(responses, lengths.tolist(), strict=True))
-    ]
+    return auto.kwargs["tokenizer"].batch_decode(generated, skip_special_tokens=True)

@@ -3,6 +3,11 @@ from dataclasses import dataclass, field
 from collections import Counter
 import sys
 
+from .. import MAX_BATCH_SIZE
+
+# One warp reduces a row, with at most 16 FP32 logits per lane.
+MAX_ATTENTION_SLOTS = 512
+
 
 def architecture(capability, supported):
     major, minor = capability
@@ -12,8 +17,8 @@ def architecture(capability, supported):
     return f"sm_{sm}"
 
 
-def attention_allowed(backend, batch, prompt, capacity, padded):
-    if padded or (batch, prompt, capacity) != (10, 65, 192):
+def attention_allowed(backend, batch, capacity):
+    if not (1 <= batch <= MAX_BATCH_SIZE and 1 <= capacity <= MAX_ATTENTION_SLOTS):
         return False
     # Missing precision controls mean we cannot establish the reduction contract.
     reduction = getattr(backend, "fp16_bf16_reduction_math_sdp_allowed", None)

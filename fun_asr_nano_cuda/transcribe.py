@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from . import MAX_BATCH_SIZE
 from .subtitles import hide_trailing_punctuation, render, render_json, segment
 
 
@@ -143,8 +144,8 @@ def batch_size_arg(value):
     if value == "auto":
         return None
     size = int(value)
-    if not 1 <= size <= 64:
-        raise argparse.ArgumentTypeError("批大小应为 auto 或 1 到 64 之间的整数")
+    if not 1 <= size <= MAX_BATCH_SIZE:
+        raise argparse.ArgumentTypeError(f"批大小应为 auto 或 1 到 {MAX_BATCH_SIZE} 之间的整数")
     return size
 
 
@@ -352,8 +353,14 @@ def parse_args(argv=None):
     parser.add_argument(
         "--batch-size",
         type=batch_size_arg,
-        metavar="auto|1-64",
-        help="CUDA 每批最多识别的片段数，默认按可用显存选择，1 为原版逐段模式",
+        metavar=f"auto|1-{MAX_BATCH_SIZE}",
+        help="CUDA 每批最多解码的片段数，默认按可用显存选择（最高 16），1 为原版逐段模式",
+    )
+    parser.add_argument(
+        "--encoder-batch-size",
+        type=batch_size_arg,
+        metavar=f"auto|2-{MAX_BATCH_SIZE}",
+        help="CUDA 加速时声学编码的批大小上限，默认跟随解码，可指定更大的值",
     )
     parser.add_argument("--language", choices=LANGUAGES, default="auto")
     parser.add_argument("--hotword", action="append", default=[], help="识别热词，可重复指定")
@@ -379,6 +386,11 @@ def parse_args(argv=None):
     parser.add_argument("--offline", action="store_true", help="仅使用本地模型或缓存，禁止下载")
     parser.add_argument("--force", action="store_true", help="允许替换已有字幕")
     args = parser.parse_args(argv)
+    if args.encoder_batch_size is not None:
+        if args.engine == "standard" or args.device == "cpu" or args.batch_size == 1:
+            parser.error("--encoder-batch-size 仅适用于 CUDA 加速批处理")
+        if args.encoder_batch_size < (args.batch_size or 2):
+            parser.error("--encoder-batch-size 不能小于解码批大小，且至少为 2")
     # Validate all explicit paths before decoding or downloading either model.
     if args.model_dir is not None:
         args.model_dir = validate_model_dir(ASR, args.model_dir)
