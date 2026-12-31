@@ -187,7 +187,10 @@ def infer(args):
 
                 sys.setswitchinterval(0.0005)
                 model = load_model(
-                    root, start_vad, compact_encoder="compact-encoder" not in args.disable
+                    root,
+                    start_vad,
+                    meta_init="meta-init" not in args.disable,
+                    compact_encoder="compact-encoder" not in args.disable,
                 )
             except (AttributeError, TypeError, ImportError, NotImplementedError) as error:
                 raise Retry(RETRY_LOADER, error) from error

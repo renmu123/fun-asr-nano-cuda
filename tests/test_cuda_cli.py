@@ -123,11 +123,12 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
         self.standard.assert_not_called()
 
-    def test_compact_encoder_opt_out_keeps_fast_loader(self):
-        self.call.return_value = 0
-        argv = [str(self.source), "--engine", "fast", "--disable", "compact-encoder"]
-        self.assertEqual(cli.run(argv), 0)
-        self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
+    def test_loader_options_can_be_disabled_independently(self):
+        for feature in ("compact-encoder", "meta-init"):
+            with self.subTest(feature=feature):
+                argv = [str(self.source), "--engine", "fast", "--disable", feature]
+                self.assertEqual(cli.run(argv), 0)
+                self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
         self.standard.assert_not_called()
 
     def test_bad_import_cannot_loop(self):

@@ -7,6 +7,7 @@ FEATURES = (
     "omp-sleep",
     "lazy-import",
     "fast-load",
+    "meta-init",
     "compact-encoder",
     "cuda-vad",
     "fast-vad",

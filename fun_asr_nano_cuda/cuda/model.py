@@ -53,6 +53,23 @@ def no_random_init(torch):
         yield
 
 
+@contextmanager
+def nano_init(model_classes, *, meta_init):
+    """Apply the meta device only to the ASR constructor, never the frontend or loader."""
+    if not meta_init or "FunASRNano" not in model_classes:
+        yield
+        return
+
+    constructor = model_classes["FunASRNano"]
+
+    def build(**kwargs):
+        with torch.device("meta"):
+            return constructor(**kwargs)
+
+    with patch.dict(model_classes, {"FunASRNano": build}):
+        yield
+
+
 def identical_token_weights(embedding, projection):
     """Only share bit-identical dense BF16 tables in the inference worker."""
     return (
@@ -153,6 +170,12 @@ def assign_checkpoint(model, sd, *, compact_encoder, packed_device=None):
     """Validate the complete checkpoint before substituting inference-only layers."""
     compact, packed_bytes = _prepare_checkpoint(model, sd, compact_encoder)
     model.load_state_dict(sd, strict=True, assign=True)
+    # Strict loading does not check non-persistent buffers. Never run inference
+    # with a placeholder or fabricate values for a missing runtime tensor.
+    for tensors in (model.named_parameters(), model.named_buffers()):
+        for name, tensor in tensors:
+            if tensor.is_meta:
+                raise NotImplementedError(f"Uninitialized meta tensor: {name}")
     model.on_pretrained_model_loaded(frozenset(sd))
     if compact:
         for path, layer in compact.items():
@@ -161,7 +184,7 @@ def assign_checkpoint(model, sd, *, compact_encoder, packed_device=None):
         print(f"声学编码器 · BF16 存储 {mib:.2f} MiB · 按层转为 FP32 计算", file=sys.stderr)
 
 
-def load_model(root, start_vad, *, compact_encoder=True):
+def load_model(root, start_vad, *, meta_init=True, compact_encoder=True):
     from funasr import AutoModel
     from funasr.models.fun_asr_nano import model as nano
 
@@ -190,10 +213,13 @@ def load_model(root, start_vad, *, compact_encoder=True):
         move_for_inference(model, device)
         torch.cuda.synchronize()
 
-    with no_random_init(torch), patch.object(nano, "AutoConfig", Settings), patch.object(
-        nano, "AutoModelForCausalLM", NanoQwen
-    ), patch.dict(api.tables.tokenizer_classes, {"HuggingfaceTokenizer": Tokenizer}), patch.object(
-        api, "load_pretrained_model", fill
+    with (
+        nano_init(api.tables.model_classes, meta_init=meta_init),
+        no_random_init(torch),
+        patch.object(nano, "AutoConfig", Settings),
+        patch.object(nano, "AutoModelForCausalLM", NanoQwen),
+        patch.dict(api.tables.tokenizer_classes, {"HuggingfaceTokenizer": Tokenizer}),
+        patch.object(api, "load_pretrained_model", fill),
     ):
         obj, settings = AutoModel.build_model(
             model=str(root),

@@ -57,7 +57,10 @@ class RMS(nn.Module):
 class Rotary(nn.Module):
     def __init__(self):
         super().__init__()
-        inv = 1.0 / (1000000 ** (torch.arange(0, 128, 2).float() / 128))
+        # Non-persistent RoPE frequencies have no checkpoint entry to assign.
+        device = torch.get_default_device()
+        steps = torch.arange(0, 128, 2, device="cpu" if device.type == "meta" else device)
+        inv = 1.0 / (1000000 ** (steps.float() / 128))
         self.register_buffer("inv_freq", inv.bfloat16(), persistent=False)
 
     def forward(self, x, pos):
