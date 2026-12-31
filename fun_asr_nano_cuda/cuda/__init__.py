@@ -4,6 +4,7 @@ UNSUPPORTED = 75
 RETRY_IMPORT = 76
 RETRY_LOADER = 77
 FEATURES = (
+    "omp-sleep",
     "lazy-import",
     "fast-load",
     "compact-encoder",

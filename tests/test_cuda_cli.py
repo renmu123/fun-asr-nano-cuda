@@ -83,6 +83,24 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("fast-load", commands[2])
         self.standard.assert_not_called()
 
+    def test_openmp_sleep_is_local_to_workers_including_retries(self):
+        os.environ.pop("KMP_BLOCKTIME", None)
+        self.call.side_effect = [RETRY_IMPORT, RETRY_LOADER, UNSUPPORTED]
+        self.assertEqual(cli.run([str(self.source)]), 0)
+        self.assertEqual(self.call.call_count, 3)
+        for call in self.call.call_args_list:
+            self.assertEqual(call.kwargs["env"]["KMP_BLOCKTIME"], "0")
+        self.standard.assert_called_once()
+        self.assertNotIn("KMP_BLOCKTIME", os.environ)
+
+    def test_openmp_sleep_respects_user_setting_and_opt_out(self):
+        os.environ["KMP_BLOCKTIME"] = "20"
+        self.assertEqual(cli.run([str(self.source)]), 0)
+        self.assertEqual(self.call.call_args.kwargs["env"]["KMP_BLOCKTIME"], "20")
+        self.assertEqual(os.environ.pop("KMP_BLOCKTIME"), "20")
+        self.assertEqual(cli.run([str(self.source), "--disable", "omp-sleep"]), 0)
+        self.assertNotIn("KMP_BLOCKTIME", self.call.call_args.kwargs["env"])
+
     def test_disable_vad_and_reuse_independently_of_graph_capture(self):
         self.call.return_value = 0
         argv = [
@@ -122,12 +140,9 @@ class RoutingTests(unittest.TestCase):
         self.enterContext(patch.object(cli, "eligible", return_value=True))
         self.enterContext(patch.dict(os.environ, HF_HUB_OFFLINE="0"))
 
-        def check(cmd):
-            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
-            return 0
-
-        self.call.side_effect = check
         self.assertEqual(cli.run([str(self.source), "--offline"]), 0)
+        self.assertEqual(self.call.call_args.kwargs["env"]["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(self.call.call_args.kwargs["env"]["TRANSFORMERS_OFFLINE"], "1")
         self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
         self.standard.assert_not_called()
 

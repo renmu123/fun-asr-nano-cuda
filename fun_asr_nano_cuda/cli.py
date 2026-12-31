@@ -26,9 +26,14 @@ def dispatch(args, argv):
         # Imports and model registries cannot reliably be reset in the same interpreter.
         # A worker can request each narrower retry only once, before any file is written.
         disabled = set(args.disable)
+        # OpenMP can initialize during import. Set the worker's environment before
+        # startup and leave the parent (including any standard retry) untouched.
+        env = os.environ.copy()
+        if "omp-sleep" not in disabled:
+            env.setdefault("KMP_BLOCKTIME", "0")
         extra = []
         while True:
-            code = subprocess.call([*worker, *extra, *argv])
+            code = subprocess.call([*worker, *extra, *argv], env=env)
             feature = {RETRY_IMPORT: "lazy-import", RETRY_LOADER: "fast-load"}.get(code)
             if feature is None:
                 break

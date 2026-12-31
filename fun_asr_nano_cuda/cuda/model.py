@@ -86,14 +86,16 @@ def move_for_inference(model, device):
 class _CompactLayer(torch.nn.Module):
     """Keep a single BF16 buffer per encoder layer in the inference worker."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, packed_device):
         super().__init__()
         self.layer = layer
         params = dict(layer.named_parameters())
         self.shapes = {name: value.shape for name, value in params.items()}
         self.sizes = [value.numel() for value in params.values()]
         flat = torch.cat([value.detach().view(-1) for value in params.values()])
-        self.register_buffer("packed", flat)
+        # Upload each block before packing the next. The later model.to(device)
+        # reuses this buffer instead of retaining all packed blocks on the host.
+        self.register_buffer("packed", flat.to(device=packed_device, non_blocking=True))
         # functional_call supplies the parameters only during forward. Keeping
         # their original tensors here would upload a second copy of each block.
         for name in params:
@@ -117,8 +119,8 @@ def _encoder_layers(encoder):
             yield name, child
 
 
-def assign_checkpoint(model, sd, *, compact_encoder):
-    """Validate the complete checkpoint before substituting inference-only layers."""
+def _prepare_checkpoint(model, sd, compact_encoder):
+    """Scope references to the initial weights so they expire before assign=True."""
     dst = model.state_dict()
     if set(sd) != set(dst) or not sd:
         raise ValueError("Unexpected checkpoint keys")
@@ -144,12 +146,18 @@ def assign_checkpoint(model, sd, *, compact_encoder):
             raise ValueError(f"Shape mismatch for {key}")
         if target.dtype != weight.dtype and key not in keep_bf16:
             sd[key] = weight.to(dtype=target.dtype)
+    return compact, sum(sd[key].nbytes for key in keep_bf16)
+
+
+def assign_checkpoint(model, sd, *, compact_encoder, packed_device=None):
+    """Validate the complete checkpoint before substituting inference-only layers."""
+    compact, packed_bytes = _prepare_checkpoint(model, sd, compact_encoder)
     model.load_state_dict(sd, strict=True, assign=True)
     model.on_pretrained_model_loaded(frozenset(sd))
     if compact:
         for path, layer in compact.items():
-            model.audio_encoder.set_submodule(path, _CompactLayer(layer))
-        mib = sum(sd[key].nbytes for key in keep_bf16) / 2**20
+            model.audio_encoder.set_submodule(path, _CompactLayer(layer, packed_device))
+        mib = packed_bytes / 2**20
         print(f"声学编码器 · BF16 存储 {mib:.2f} MiB · 按层转为 FP32 计算", file=sys.stderr)
 
 
@@ -174,7 +182,10 @@ def load_model(root, start_vad, *, compact_encoder=True):
                 raise
             print("权重无法映射，使用内存加载。", file=sys.stderr)
             sd = torch.load(path, map_location="cpu", weights_only=True)
-        assign_checkpoint(model, sd, compact_encoder=compact_encoder)
+        assign_checkpoint(model, sd, compact_encoder=compact_encoder, packed_device=device)
+        # The model owns the assigned parameters. Drop the extra references so
+        # CPU storage can be released as the remaining layers move to CUDA.
+        del sd
         start_vad()
         move_for_inference(model, device)
         torch.cuda.synchronize()

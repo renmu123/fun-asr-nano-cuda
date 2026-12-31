@@ -4,6 +4,7 @@ from importlib.util import find_spec
 from io import StringIO
 import os
 import unittest
+import weakref
 
 
 @unittest.skipUnless(find_spec("torch") is not None, "requires PyTorch")
@@ -34,9 +35,9 @@ class CompactEncoderTests(unittest.TestCase):
         model.on_pretrained_model_loaded = lambda keys: setattr(model, "loaded_keys", keys)
         return model
 
-    def load(self, compact=True):
+    def load(self, compact=True, packed_device=None):
         model = self.make_model()
-        self.assign(model, self.checkpoint.copy(), compact_encoder=compact)
+        self.assign(model, self.checkpoint.copy(), compact_encoder=compact, packed_device=packed_device)
         self.assertEqual(model.loaded_keys, set(self.checkpoint))
         return model.eval()
 
@@ -44,8 +45,14 @@ class CompactEncoderTests(unittest.TestCase):
         import torch
 
         ref = self.load(False).to(device).audio_encoder
-        net = self.load().to(device)
+        net = self.load(packed_device=device)
         enc = net.audio_encoder
+        blocks = [*enc.blocks, enc.after_norm]
+        self.assertEqual(net.audio_adaptor.weight.device.type, "cpu")
+        self.assertTrue(all(layer.packed.device.type == device for layer in blocks))
+        addresses = [layer.packed.data_ptr() for layer in blocks]
+        net.to(device)
+        self.assertEqual([layer.packed.data_ptr() for layer in blocks], addresses)
         self.assertEqual(net.audio_adaptor.weight.dtype, torch.float32)
         keys = {
             k.removeprefix("audio_encoder.") for k in self.checkpoint if k.startswith("audio_encoder.")
@@ -54,7 +61,7 @@ class CompactEncoderTests(unittest.TestCase):
         expected_bytes = sum(p.nbytes for p in ref.parameters())
         for batch in (3, 1):
             x = torch.randn(batch, 4, 4, device=device)
-            for layer, baseline in zip([*enc.blocks, enc.after_norm], [*ref.blocks, ref.after_norm]):
+            for layer, baseline in zip(blocks, [*ref.blocks, ref.after_norm], strict=True):
                 expected = baseline(x)
                 x = layer(x)
                 self.assertEqual(x.dtype, torch.float32)
@@ -69,6 +76,22 @@ class CompactEncoderTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FUN_ASR_TEST_CUDA") == "1", "requires FUN_ASR_TEST_CUDA=1")
     def test_storage_and_repeated_fp32_forward_cuda(self):
         self.check_forward("cuda")
+
+    def test_initial_state_views_released_before_assignment(self):
+        model = self.make_model()
+        views = []
+
+        def remember_views(module, state, prefix, metadata):
+            views.extend(weakref.ref(value) for value in state.values())
+
+        def before_load(module, *args):
+            self.assertTrue(views)
+            self.assertTrue(all(ref() is None for ref in views))
+
+        model.register_state_dict_post_hook(remember_views)
+        model.register_load_state_dict_pre_hook(before_load)
+        self.assign(model, self.checkpoint.copy(), compact_encoder=True)
+        self.assertEqual(model.loaded_keys, set(self.checkpoint))
 
     def test_mixed_layer_preserves_original_fp32_values(self):
         import torch
