@@ -3,7 +3,7 @@
 UNSUPPORTED = 75
 RETRY_IMPORT = 76
 RETRY_LOADER = 77
-FEATURES = ("lazy-import", "fast-load", "graph", "fused", "attention")
+FEATURES = ("lazy-import", "fast-load", "cuda-vad", "graph", "graph-reuse", "fused", "attention")
 
 
 class Unsupported(Exception):

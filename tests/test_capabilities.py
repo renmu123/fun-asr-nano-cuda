@@ -89,6 +89,36 @@ class RuntimeTests(unittest.TestCase):
         self.runtime = Runtime()
         self.enterContext(redirect_stderr(StringIO()))
 
+    def test_graph_reuse_counts_only_active_kernels(self):
+        layout, state = (16, 80, False, None), object()
+        self.runtime.remember_graph(layout, state, fused=True, attention=False)
+        self.assertIs(self.runtime.lookup_graph(layout), state)
+        self.assertEqual(self.runtime.used, {"graph": 1, "graph-reuse": 1, "fused": 1})
+        self.runtime.skip("fused", "test")
+        self.assertIsNone(self.runtime.lookup_graph(layout))
+
+    def test_changed_graph_layout_evicts_previous_batch(self):
+        layout = (16, 80, False, None)
+        for other in ((16, 80, True, None), (16, 88, False, None), (7, 80, False, None)):
+            self.runtime.remember_graph(layout, object(), fused=True, attention=False)
+            self.assertIsNone(self.runtime.lookup_graph(other))
+            self.assertIsNone(self.runtime.lookup_graph(layout))
+
+    def test_graph_can_be_discarded_before_growing_kv(self):
+        layout = (10, 192, False, 65)
+        self.runtime.remember_graph(layout, object(), fused=True, attention=True)
+        self.assertIsNone(self.runtime.lookup_graph((10, 192, False, 64)))
+        self.runtime.remember_graph(layout, object(), fused=True, attention=True)
+        self.runtime.drop_graph()
+        self.assertIsNone(self.runtime.lookup_graph(layout))
+
+    def test_capturing_without_reuse_does_not_retain_a_graph(self):
+        for option in ("graph", "graph-reuse"):
+            runtime = Runtime({option})
+            runtime.remember_graph((16, 80), object(), fused=True, attention=False)
+            runtime.disabled.clear()
+            self.assertIsNone(runtime.lookup_graph((16, 80)))
+
     def test_missing_nvrtc_is_not_retried_on_every_batch(self):
         broken = Mock(side_effect=OSError("NVRTC not found"))
         probe = Mock()

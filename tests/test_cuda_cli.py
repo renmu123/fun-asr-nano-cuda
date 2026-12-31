@@ -60,6 +60,21 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("fast-load", commands[2])
         self.standard.assert_not_called()
 
+    def test_disable_vad_and_reuse_independently_of_graph_capture(self):
+        self.call.return_value = 0
+        argv = [
+            str(self.source),
+            "--engine",
+            "fast",
+            "--disable",
+            "cuda-vad",
+            "--disable",
+            "graph-reuse",
+        ]
+        self.assertEqual(cli.run(argv), 0)
+        self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
+        self.standard.assert_not_called()
+
     def test_bad_import_cannot_loop(self):
         self.call.return_value = RETRY_IMPORT
         self.assertEqual(cli.run([str(self.source)]), 0)

@@ -90,7 +90,7 @@ def backend_context(padded):
     return sdpa_kernel(allowed)
 
 
-def execution_step(runtime, llm, token, positions, offset, past, valid, padded, prompt):
+def execution_step(runtime, llm, token, positions, offset, past, valid, padded, prompt, layout):
     locations = torch.arange(valid.size(1), device=token.device)
     b, capacity = valid.shape
     ops = attention = None
@@ -142,7 +142,44 @@ def execution_step(runtime, llm, token, positions, offset, past, valid, padded, 
         return output
 
     runtime.used["graph"] += 1
+    runtime.remember_graph(
+        layout,
+        (replay, token, positions, offset, past, valid),
+        fused=ops is not None,
+        attention=attention is not None,
+    )
     return replay
+
+
+def prepare_step(runtime, llm, token, position_ids, past, mask, capacity, padded):
+    b, s = mask.shape
+    # Only the custom attention kernel depends on the exact prompt length.
+    # The other graphs use a device-side offset and a fixed-size KV mask.
+    layout = (b, capacity, padded, s if b == 10 else None)
+    previous = runtime.lookup_graph(layout)
+    if previous is None:
+        expand_cache(past, capacity)
+        pos = position_ids[:, -1:].contiguous() + 1
+        offset = torch.full((1,), s, dtype=torch.long, device=token.device)
+        valid = torch.ones((b, capacity), dtype=torch.bool, device=token.device)
+        valid[:, :s].copy_(mask)
+        step = execution_step(runtime, llm, token, pos, offset, past, valid, padded, s, layout)
+        return step, token, pos, offset, past, valid
+
+    # A captured graph reads the original addresses. Restore the same values as
+    # a fresh capture, including zeroed KV tails and the complete padding mask.
+    step, old_token, pos, offset, slots, valid = previous
+    old_token.copy_(token)
+    pos.copy_(position_ids[:, -1:] + 1)
+    offset.fill_(s)
+    valid.fill_(True)
+    valid[:, :s].copy_(mask)
+    for dest, src in zip(slots.layers, past.layers, strict=True):
+        dest.keys.zero_()
+        dest.values.zero_()
+        dest.keys[:, :, :s].copy_(src.keys)
+        dest.values[:, :, :s].copy_(src.values)
+    return previous
 
 
 def generate(llm, runtime, **kwargs):
@@ -186,12 +223,9 @@ def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_ne
     padded = not mask.all().item()
     # Release idle encoder / prefill blocks before allocating the fixed KV buffers.
     torch.cuda.empty_cache()
-    expand_cache(past, capacity)
-    pos = position_ids[:, -1:].contiguous() + 1
-    offset = torch.full((1,), s, dtype=torch.long, device=x.device)
-    valid = torch.ones((b, capacity), dtype=torch.bool, device=x.device)
-    valid[:, :s].copy_(mask)
-    step = execution_step(runtime, llm, token, pos, offset, past, valid, padded, s)
+    step, token, pos, offset, past, valid = prepare_step(
+        runtime, llm, token, position_ids, past, mask, capacity, padded
+    )
     done = token.eq(eos)
     result = [token.clone()]
     stopped = False
@@ -202,6 +236,7 @@ def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_ne
             # All static slots now contain real positions. Reuse them as a normal
             # DynamicCache and continue to the original EOS or max_new_tokens.
             if step is not None:
+                runtime.drop_graph()
                 step = None
                 growing = valid.to(mask.dtype)
             growing = F.pad(growing, (0, 1), value=1)

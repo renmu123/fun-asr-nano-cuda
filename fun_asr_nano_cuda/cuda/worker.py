@@ -88,7 +88,7 @@ def standard_load(args):
 
 
 def infer(args):
-    # The audio worker runs FFmpeg and then VAD. CUDA stays on the main thread.
+    # The audio worker runs FFmpeg and then VAD, completing before graph capture.
     with tempfile.TemporaryFile() as pcm, ThreadPoolExecutor(max_workers=1) as pool:
         decoded = pool.submit(cli.decode, args.input, pcm)
         fast_load = "fast-load" not in args.disable
@@ -120,6 +120,13 @@ def infer(args):
                 raise Retry(RETRY_LOADER, error) from error
         size = decoded.result()
         vad = cli.load_model(cli.VAD, "cpu", args, max_single_segment_time=20000)
+        if "cuda-vad" not in args.disable:
+            from .vad import enable_cuda_vad
+
+            if enable_cuda_vad(vad):
+                print("语音检测 · FSMN 编码器使用 CUDA", file=sys.stderr)
+            else:
+                print("当前 VAD 编码器不是 FSMN，保留原有设备。", file=sys.stderr)
         detection = None
 
         def start_vad():
@@ -144,6 +151,7 @@ def infer(args):
         if detection is None:
             raise Retry(RETRY_LOADER, "模型构建流程与快速加载路径不匹配")
         ranges = detection.result()
+        vad = None  # The detection future is finished. Release its network before ASR.
         if not ranges:
             raise RuntimeError("未检测到人声，未写入字幕。")
         return recognize(torch, args, pcm, ranges, model)
