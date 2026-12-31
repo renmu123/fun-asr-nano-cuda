@@ -32,7 +32,7 @@ def graph_retention_plan(batches, width):
 
 def recognize(torch, args, pcm, ranges, model):
     from ..batch import generate_batch, compact_alignment
-    from .decode import generate
+    from .decode import capacity_for, generate
 
     _, width = cli.decoding_options("cuda", args.batch_size)
     if width < 2:
@@ -45,6 +45,13 @@ def recognize(torch, args, pcm, ranges, model):
     stream.wait_stream(torch.cuda.current_stream())
     runtime = Runtime(set(args.disable))
     keep_graph = iter(retention)
+
+    def before_encode(lengths, limit):
+        # The decoder left-pads to the longest prompt in this group. Check the
+        # exact layout on the host before encoder and adaptor workspaces grow.
+        b, length = len(lengths), max(lengths)
+        capacity = capacity_for(model.model.llm, b, length, limit)
+        runtime.discard_incompatible_graph((b, capacity, min(lengths) != length))
 
     def generator(**kwargs):
         return generate(model.model.llm, runtime, keep_graph=next(keep_graph), **kwargs)
@@ -68,6 +75,7 @@ def recognize(torch, args, pcm, ranges, model):
                 align_result=compact_alignment,
                 generate=generator,
                 decode_width=width,
+                before_encode=before_encode,
             )
             for i, output in zip(ids, outputs, strict=True):
                 results[i] = output

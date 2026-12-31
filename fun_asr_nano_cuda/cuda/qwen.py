@@ -171,7 +171,7 @@ class NanoQwen(nn.Module):
         super().__init__()
         self.config = cfg
         self.model = Backbone(cfg)
-        # The installed full Nano checkpoint supplies two separate parameters.
+        # Load both checkpoint entries independently before checking for equality.
         self.lm_head = linear(1024, 151936)
 
     def get_input_embeddings(self):

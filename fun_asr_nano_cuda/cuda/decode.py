@@ -217,8 +217,8 @@ def _decode(llm, runtime, *, inputs_embeds, attention_mask, pad_token_id, max_ne
     position_ids = mask.long().cumsum(-1) - 1
     position_ids.masked_fill_(mask == 0, 1)
     padded = not mask.all().item()
-    # Width alone was known at the previous step. Now the complete layout is
-    # available, so an obsolete cache need not overlap the new prefill.
+    # Check the actual layout for every group, including groups after the
+    # first one within a single encoder pass.
     runtime.discard_incompatible_graph((b, capacity, padded))
     pre = llm(
         inputs_embeds=x,

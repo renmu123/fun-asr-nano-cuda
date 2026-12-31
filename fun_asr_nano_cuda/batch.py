@@ -74,7 +74,7 @@ def compact_alignment(model, frames, response):
 @torch.inference_mode()
 def generate_batch(
     auto, audio, language, hotwords, dtype, *, align_result=aligned_result, generate=None,
-    decode_width=None,
+    decode_width=None, before_encode=None,
 ):
     """Use Nano's own frontend, prompt and alignment with a padded encoder/LLM pass."""
     model = auto.model
@@ -84,6 +84,13 @@ def generate_batch(
     for waveform in audio:
         contents = model.data_template(model.generate_chatml(prompt, waveform))
         rows.append(model.data_load_speech(contents, meta_data={}, **auto.kwargs))
+
+    width = decode_width or len(rows)
+    limit = auto.kwargs.get("max_length", 512)
+    if before_encode is not None:
+        # Only the first decoder group can reuse the preceding batch's graph.
+        # Source lengths already include the placeholders for audio embeddings.
+        before_encode([len(row["source_ids"][0]) for row in rows[:width]], limit)
 
     # Right padding belongs to the acoustic encoder only. Its mask is based
     # on unpadded frame counts, including for the CTC decoder.
@@ -95,11 +102,10 @@ def generate_batch(
 
     # Rebuild prompts per decode group. Slicing a mask padded to the encoder
     # batch would change the decoder layout and waste KV slots on short groups.
-    width = decode_width or len(rows)
     responses = []
     for start in range(0, len(rows), width):
         group = slice(start, start + width)
-        responses.extend(_decode_group(auto, rows[group], adapted[group], dtype, generate))
+        responses.extend(_decode_group(auto, rows[group], adapted[group], dtype, generate, limit))
     del adapted, rows
     decoded, _ = model.ctc_decoder(encoded, lengths)
     return [
@@ -108,7 +114,7 @@ def generate_batch(
     ]
 
 
-def _decode_group(auto, rows, adapted, dtype, generate):
+def _decode_group(auto, rows, adapted, dtype, generate, limit):
     model = auto.model
     device = adapted.device
 
@@ -134,6 +140,6 @@ def _decode_group(auto, rows, adapted, dtype, generate):
             inputs_embeds=embeds,
             attention_mask=mask,
             pad_token_id=llm.config.pad_token_id or llm.config.eos_token_id,
-            max_new_tokens=auto.kwargs.get("max_length", 512),
+            max_new_tokens=limit,
         )
     return auto.kwargs["tokenizer"].batch_decode(generated, skip_special_tokens=True)

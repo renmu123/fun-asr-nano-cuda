@@ -22,6 +22,12 @@ class EncoderGroupTests(unittest.TestCase):
         def identity(x, lengths):
             return x, lengths
 
+        before_encode = Mock()
+
+        def encode(x, lengths):
+            before_encode.assert_called_once_with([2, 3], 100)
+            return x, lengths
+
         def embedding(tokens):
             return tokens.float().unsqueeze(-1)
 
@@ -34,7 +40,7 @@ class EncoderGroupTests(unittest.TestCase):
             generate_chatml=lambda prompt, audio: audio,
             data_template=lambda x: x,
             data_load_speech=row,
-            encode=Mock(side_effect=identity),
+            encode=Mock(side_effect=encode),
             audio_adaptor=identity,
             ctc_decoder=Mock(side_effect=identity),
             llm=llm,
@@ -42,14 +48,16 @@ class EncoderGroupTests(unittest.TestCase):
         groups = []
 
         def generate(inputs_embeds, attention_mask, **kwargs):
+            self.assertEqual(kwargs["max_new_tokens"], 100)
             groups.append(attention_mask.tolist())
             return inputs_embeds[:, -1, 0].long()
 
         tokenizer = NS(batch_decode=lambda ids, **kwargs: ids.tolist())
         result = generate_batch(
-            NS(model=model, kwargs={"tokenizer": tokenizer}),
+            NS(model=model, kwargs={"tokenizer": tokenizer, "max_length": 100}),
             [1, 2, 3, 4, 5], "auto", [], "bf16",
             decode_width=2,
+            before_encode=before_encode,
             generate=generate,
             align_result=lambda model, frames, text: (frames.shape[1], text),
         )

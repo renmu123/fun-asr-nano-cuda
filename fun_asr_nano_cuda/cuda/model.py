@@ -53,6 +53,36 @@ def no_random_init(torch):
         yield
 
 
+def identical_token_weights(embedding, projection):
+    """Only share bit-identical dense BF16 tables in the inference worker."""
+    return (
+        embedding.shape == projection.shape
+        and embedding.dtype == projection.dtype == torch.bfloat16
+        and embedding.device == projection.device
+        and embedding.is_contiguous()
+        and projection.is_contiguous()
+        # Compare bits, including the sign of zeros, without converting to FP32.
+        and torch.equal(embedding.view(torch.int16), projection.view(torch.int16))
+    )
+
+
+def move_for_inference(model, device):
+    embedding = model.llm.get_input_embeddings()
+    head = model.llm.lm_head
+    share = identical_token_weights(embedding.weight, head.weight)
+    if share:
+        # Module.to can replace Parameter objects on a device change. Omit the
+        # duplicate during transfer, then bind the actual destination parameter.
+        head.weight = None
+    try:
+        model.to(device, non_blocking=True)
+    finally:
+        if share:
+            head.weight = embedding.weight
+    if share:
+        print("Qwen3 输入嵌入和输出投影权重逐位相同，已共享显存。", file=sys.stderr)
+
+
 def load_model(root, start_vad):
     from funasr import AutoModel
     from funasr.models.fun_asr_nano import model as nano
@@ -86,7 +116,7 @@ def load_model(root, start_vad):
         model.load_state_dict(sd, strict=True, assign=True)
         model.on_pretrained_model_loaded(frozenset(sd))
         start_vad()
-        model.to(device, non_blocking=True)
+        move_for_inference(model, device)
         torch.cuda.synchronize()
 
     with no_random_init(torch), patch.object(nano, "AutoConfig", Settings), patch.object(
