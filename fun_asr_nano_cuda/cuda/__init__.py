@@ -6,6 +6,7 @@ RETRY_LOADER = 77
 FEATURES = (
     "lazy-import",
     "fast-load",
+    "compact-encoder",
     "cuda-vad",
     "fast-vad",
     "graph",

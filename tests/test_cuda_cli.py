@@ -105,6 +105,13 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
         self.standard.assert_not_called()
 
+    def test_compact_encoder_opt_out_keeps_fast_loader(self):
+        self.call.return_value = 0
+        argv = [str(self.source), "--engine", "fast", "--disable", "compact-encoder"]
+        self.assertEqual(cli.run(argv), 0)
+        self.assertEqual(self.call.call_args.args[0][-len(argv) :], argv)
+        self.standard.assert_not_called()
+
     def test_bad_import_cannot_loop(self):
         self.call.return_value = RETRY_IMPORT
         self.assertEqual(cli.run([str(self.source)]), 0)

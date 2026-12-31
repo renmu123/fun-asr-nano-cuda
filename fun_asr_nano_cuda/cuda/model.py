@@ -83,7 +83,77 @@ def move_for_inference(model, device):
         print("Qwen3 输入嵌入和输出投影权重逐位相同，已共享显存。", file=sys.stderr)
 
 
-def load_model(root, start_vad):
+class _CompactLayer(torch.nn.Module):
+    """Keep a single BF16 buffer per encoder layer in the inference worker."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.layer = layer
+        params = dict(layer.named_parameters())
+        self.shapes = {name: value.shape for name, value in params.items()}
+        self.sizes = [value.numel() for value in params.values()]
+        flat = torch.cat([value.detach().view(-1) for value in params.values()])
+        self.register_buffer("packed", flat)
+        # functional_call supplies the parameters only during forward. Keeping
+        # their original tensors here would upload a second copy of each block.
+        for name in params:
+            path, _, attr = name.rpartition(".")
+            layer.get_submodule(path).register_parameter(attr, None)
+
+    def forward(self, *args, **kwargs):
+        # One cast per block. The views and their FP32 storage die after the call.
+        chunks = self.packed.float().split(self.sizes)
+        weights = {key: part.view(shape) for (key, shape), part in zip(self.shapes.items(), chunks)}
+        return torch.func.functional_call(self.layer, weights, args, kwargs, tie_weights=False)
+
+
+def _encoder_layers(encoder):
+    """Yield individual blocks and output norms, never an entire encoder stack."""
+    for name, child in encoder.named_children():
+        if isinstance(child, torch.nn.ModuleList):
+            for i, layer in enumerate(child):
+                yield f"{name}.{i}", layer
+        elif isinstance(child, torch.nn.LayerNorm):
+            yield name, child
+
+
+def assign_checkpoint(model, sd, *, compact_encoder):
+    """Validate the complete checkpoint before substituting inference-only layers."""
+    dst = model.state_dict()
+    if set(sd) != set(dst) or not sd:
+        raise ValueError("Unexpected checkpoint keys")
+    compact = {}
+    keep_bf16 = set()
+    if compact_encoder:
+        for path, layer in _encoder_layers(model.audio_encoder):
+            params = dict(layer.named_parameters(remove_duplicate=False))
+            if not params or len(set(params.values())) != len(params):
+                continue
+            keys = [f"audio_encoder.{path}.{name}" for name in params]
+            if all(
+                dst[key].dtype == torch.float32
+                and sd[key].dtype == torch.bfloat16
+                and sd[key].is_contiguous()
+                for key in keys
+            ):
+                compact[path] = layer
+                keep_bf16.update(keys)
+    for key, weight in sd.items():
+        target = dst[key]
+        if target.shape != weight.shape:
+            raise ValueError(f"Shape mismatch for {key}")
+        if target.dtype != weight.dtype and key not in keep_bf16:
+            sd[key] = weight.to(dtype=target.dtype)
+    model.load_state_dict(sd, strict=True, assign=True)
+    model.on_pretrained_model_loaded(frozenset(sd))
+    if compact:
+        for path, layer in compact.items():
+            model.audio_encoder.set_submodule(path, _CompactLayer(layer))
+        mib = sum(sd[key].nbytes for key in keep_bf16) / 2**20
+        print(f"声学编码器 · BF16 存储 {mib:.2f} MiB · 按层转为 FP32 计算", file=sys.stderr)
+
+
+def load_model(root, start_vad, *, compact_encoder=True):
     from funasr import AutoModel
     from funasr.models.fun_asr_nano import model as nano
 
@@ -104,17 +174,7 @@ def load_model(root, start_vad):
                 raise
             print("权重无法映射，使用内存加载。", file=sys.stderr)
             sd = torch.load(path, map_location="cpu", weights_only=True)
-        dst = model.state_dict()
-        if set(sd) != set(dst) or not sd:
-            raise ValueError("Unexpected checkpoint keys")
-        for key, weight in sd.items():
-            target = dst[key]
-            if target.shape != weight.shape:
-                raise ValueError(f"Shape mismatch for {key}")
-            if target.dtype != weight.dtype:
-                sd[key] = weight.to(dtype=target.dtype)
-        model.load_state_dict(sd, strict=True, assign=True)
-        model.on_pretrained_model_loaded(frozenset(sd))
+        assign_checkpoint(model, sd, compact_encoder=compact_encoder)
         start_vad()
         move_for_inference(model, device)
         torch.cuda.synchronize()
