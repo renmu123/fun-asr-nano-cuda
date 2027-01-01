@@ -1,0 +1,18 @@
+fun-asr-nano-cuda
+Copyright 2026-2027 renmu123 and contributors
+
+The original code in this distribution is licensed under the Apache License,
+Version 2.0. See LICENSE.
+
+The audio handling, batching, subtitle export and related tests are adapted
+from renmu123/fun-asr-agent at 5e26993c25e63a78e589a4790bfcd78f8148e22d.
+https://github.com/renmu123/fun-asr-agent/tree/5e26993c25e63a78e589a4790bfcd78f8148e22d
+This distribution includes modifications for the standalone command line,
+CUDA inference, batch scheduling and testing.
+
+FunASR (https://github.com/modelscope/FunASR)
+Copyright (c) 2025 FunASR
+See LICENSES/FunASR-MIT.txt for the upstream MIT license.
+
+Model weights, FFmpeg and third-party Python dependencies are obtained
+separately. Their respective licenses and terms apply independently.

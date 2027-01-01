@@ -1,14 +1,21 @@
 [build-system]
-requires = ["setuptools>=75,<81"]
+requires = ["setuptools>=77.0.3,<81"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "fun-asr-nano-cuda"
 version = "0.1.0"
-description = "Local Fun-ASR-Nano subtitles with an optional CUDA Graph decoder"
+description = "Generate local SRT, WebVTT and JSON subtitles with Fun-ASR-Nano and batched CUDA inference"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
+
+[project.urls]
+Repository = "https://github.com/renmu123/fun-asr-nano-cuda"
+Issues = "https://github.com/renmu123/fun-asr-nano-cuda/issues"
+Documentation = "https://github.com/renmu123/fun-asr-nano-cuda#readme"
 
 [project.scripts]
 fun-asr-nano-cuda = "fun_asr_nano_cuda.cli:main"
